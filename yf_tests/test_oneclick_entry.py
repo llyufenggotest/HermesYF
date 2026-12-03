@@ -14,6 +14,22 @@ class BootstrapEntryTests(unittest.TestCase):
             self.assertTrue(log.is_file(),p.stdout+p.stderr)
             self.assertEqual(p.returncode,73,p.stdout+p.stderr)
             self.assertNotIn('Set HERMESYF_REF',p.stderr)
+    def test_fresh_clone_can_install_older_explicit_pin(self):
+        with tempfile.TemporaryDirectory() as d:
+            home=Path(d);origin=home/'origin';origin.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git','-C',str(origin),*args],stderr=subprocess.DEVNULL,text=True).strip()
+            git('init','-b','main');git('config','user.name','Test');git('config','user.email','test@example.invalid')
+            (origin/'marker').write_text('one');git('add','.');git('commit','-qm','one');pin=git('rev-parse','HEAD')
+            (origin/'marker').write_text('two');git('commit','-qam','two')
+            b=home/'bin';b.mkdir()
+            for name,body in {'id':'echo 0','apt-get':'exit 0','python3':'exit 73'}.items():
+                p=b/name;p.write_text('#!/bin/sh\n'+body+'\n');p.chmod(0o700)
+            env={**os.environ,'PATH':str(b)+':/usr/bin:/bin','HOME':d,'INSTALL_DIR':d+'/checkout',
+                 'HERMESYF_REPO_URL':str(origin),'HERMESYF_REF':pin,'SHELL':'/bin/bash'}
+            result=subprocess.run(['bash'],input=(ROOT/'deploy.sh').read_text(),env=env,capture_output=True,text=True)
+            self.assertEqual(result.returncode,73,result.stdout+result.stderr)
+            self.assertEqual(subprocess.check_output(['git','-C',d+'/checkout','rev-parse','HEAD'],text=True).strip(),pin)
     def test_locked_mcp_overlay_is_shipped(self):
         p=ROOT/'deploy/blitzstrike.bun.lock'
         self.assertTrue(p.is_file())

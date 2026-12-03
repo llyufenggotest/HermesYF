@@ -343,7 +343,7 @@ def main(argv=None):
     mode.add_argument('--install', action='store_true', help='install missing/old tools; preserve valid binaries')
     parser.add_argument('--manifest', type=Path, default=Path(__file__).resolve().parents[1] / 'deploy/versions.json')
     parser.add_argument('--tools', help='comma-separated tool names; default: all manifest tools')
-    parser.add_argument('--bin-dir', type=Path, default=Path.home() / '.local/bin')
+    parser.add_argument('--bin-dir', type=Path, help='override all tool destinations (default: scanners in ~/go/bin, others in ~/.local/bin)')
     parser.add_argument('--cache-dir', type=Path, default=Path.home() / '.cache/hermesyf/dependencies')
     parser.add_argument('--templates', action='store_true', help='also install/check pinned Nuclei templates')
     parser.add_argument('--templates-dir', type=Path, default=Path.home() / 'nuclei-templates')
@@ -362,12 +362,13 @@ def main(argv=None):
     results = {}
     for name in names:
         spec = manifest['tools'][name]
+        bin_dir = args.bin_dir or (Path.home() / ('go/bin' if name in ('httpx', 'nuclei', 'naabu', 'subfinder') else '.local/bin'))
         try:
             if args.install:
-                results[name] = install_tool(name, spec, spec['assets'][key], args.bin_dir,
+                results[name] = install_tool(name, spec, spec['assets'][key], bin_dir,
                                              args.cache_dir, Path.home(), retries=args.retries)
             else:
-                results[name] = find_tool(name, spec['version'], args.bin_dir, Path.home())
+                results[name] = find_tool(name, spec['version'], bin_dir, Path.home())
         except (ValueError, RuntimeError, OSError, KeyError, tarfile.TarError, zipfile.BadZipFile) as exc:
             results[name] = {'ok': False, 'status': 'failed', 'error': str(exc)}
     proxy_exists = any(p.is_file() for p in (Path.home() / '.config/mihomo/config.yaml',
@@ -375,7 +376,8 @@ def main(argv=None):
     report = {'ok': all(r['ok'] for r in results.values()), 'platform': key, 'tools': results,
               'configuration': {'proxy': {'status': 'existing_not_modified' if proxy_exists else 'pending_user_configuration'},
                                 'model': {'status': 'not_managed'}},
-              'path_hint': str(args.bin_dir) + os.pathsep + str(Path.home() / 'go/bin'),
+              'path_hint': (str(args.bin_dir) if args.bin_dir else
+                            str(Path.home() / 'go/bin') + os.pathsep + str(Path.home() / '.local/bin')),
               'note': 'No services started. No proxy subscriptions, model keys, or target-network policy configured.'}
     if args.templates:
         try:

@@ -239,6 +239,8 @@ if [ "$os" != win32 ]; then
                 SHELL_CONFIG="$HOME/.bashrc"
             elif [ -f "$HOME/.bash_profile" ]; then
                 SHELL_CONFIG="$HOME/.bash_profile"
+            else
+                SHELL_CONFIG="$HOME/.profile"
             fi
         fi
 
@@ -246,18 +248,18 @@ if [ "$os" != win32 ]; then
             # Touch the file just in case it doesn't exist yet but was selected
             touch "$SHELL_CONFIG" 2>/dev/null || true
 
-            if ! echo "$PATH" | tr ':' '\n' | grep -q "^$HOME/.local/bin$"; then
-                if ! grep -q '\.local/bin' "$SHELL_CONFIG" 2>/dev/null; then
-                    echo "" >> "$SHELL_CONFIG"
-                    echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
-                    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$SHELL_CONFIG"
-                    echo -e "${GREEN}✓${NC} Added ~/.local/bin to PATH in $SHELL_CONFIG"
-                else
-                    echo -e "${GREEN}✓${NC} ~/.local/bin already in $SHELL_CONFIG"
-                fi
+            # deploy/curl|bash may already have prepended this child's PATH.
+            # Persist independently: the installer cannot change its parent shell.
+            if ! grep -Eq '^[[:space:]]*([^#[:space:]].*)?PATH=.*\.local/bin' "$SHELL_CONFIG" 2>/dev/null; then
+                echo "" >> "$SHELL_CONFIG"
+                echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
+                echo 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac' >> "$SHELL_CONFIG"
+                echo -e "${GREEN}✓${NC} Added ~/.local/bin to PATH in $SHELL_CONFIG"
             else
-                echo -e "${GREEN}✓${NC} ~/.local/bin already on PATH"
+                echo -e "${GREEN}✓${NC} ~/.local/bin already in $SHELL_CONFIG"
             fi
+            printf 'In your CURRENT shell run: source %q\n' "$SHELL_CONFIG"
+            printf 'Or run Hermes now by absolute path: %q\n' "$bin_dir/hermes"
         fi
 fi
 

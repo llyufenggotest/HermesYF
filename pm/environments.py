@@ -446,6 +446,37 @@ def _require_own_dependencies(project_root: Path) -> None:
         raise RuntimeError("no dependency environment is committed for this install")
 
 
+def _managed_scanner_dirs(project_root: Path) -> list[Path]:
+    """Opt this fork's pinned scanner directory in, never arbitrary upstream homes.
+
+    Python's httpx console script must not shadow ProjectDiscovery after venv
+    activation. The fork manifest plus an offline identity/version probe is the
+    opt-in; merely having ~/go/bin (or a Python httpx there) is not sufficient.
+    """
+    import subprocess
+
+    manifest = project_root.resolve() / "deploy" / "versions.json"
+    if os.name == "nt" or not manifest.is_file():
+        return []
+    directory = Path.home() / "go/bin"
+    binary = directory / "httpx"
+    try:
+        data = json.loads(manifest.read_text())
+        if data.get("schema_version") != 1:
+            return []
+        minimum = tuple(map(int, data["tools"]["httpx"]["version"].split(".")))
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            return []
+        result = subprocess.run([str(binary), "-version"], capture_output=True,
+                                text=True, timeout=3)
+        match = re.search(r"Current Version:\s*v?(\d+\.\d+\.\d+)", result.stdout + result.stderr)
+        if result.returncode == 0 and match and tuple(map(int, match[1].split("."))) >= minimum:
+            return [directory]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return []
+
+
 def activate_dependencies(project_root: Path) -> None:
     """Select the committed tree at process boot, before third-party imports.
 
@@ -502,6 +533,7 @@ def activate_dependencies(project_root: Path) -> None:
     # `hermes` off PATH must hit the checkout's own launcher first, never the venv's copy.
     # A sealed payload's launchers live in <payload>/bin instead.
     directories = [payload_command_dir(project_root) or project_root.resolve() / ".hermes" / "bin"]
+    directories.extend(_managed_scanner_dirs(project_root))
     # A sealed payload's Windows venv redirectors never go on PATH: a shipped venv's still
     # names the build machine, and a generation built since names PM's writable Python copy,
     # which cannot start the package's executables (see venv_command).

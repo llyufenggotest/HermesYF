@@ -1,9 +1,9 @@
 name: HermesYF regression
 on:
   push:
-    paths: ['yf_tools/**', 'yf_tests/**', 'deploy-tools/**', 'scripts/yf_healthcheck.py', 'install-yufeng.sh', 'install-blitzstrike.sh', 'deploy.sh', 'scripts/deploy_check.sh', 'plugins/yufeng-armor/**', 'skills/security/hermesyf-authorized-assessment/**', '.github/workflows/hermesyf.yml']
+    paths: ['yf_tools/**', 'yf_tests/**', 'deploy-tools/**', 'scripts/yf_healthcheck.py', 'scripts/bootstrap_dependencies.py', 'scripts/mcp_install_config.py', 'deploy/**', 'setup-hermes.sh', 'pm/environments.py', 'install-yufeng.sh', 'install-blitzstrike.sh', 'deploy.sh', 'scripts/deploy_check.sh', 'plugins/yufeng-armor/**', 'skills/security/hermesyf-authorized-assessment/**', '.github/workflows/hermesyf.yml']
   pull_request:
-    paths: ['yf_tools/**', 'yf_tests/**', 'deploy-tools/**', 'scripts/yf_healthcheck.py', 'install-yufeng.sh', 'install-blitzstrike.sh', 'deploy.sh', 'scripts/deploy_check.sh', 'plugins/yufeng-armor/**', 'skills/security/hermesyf-authorized-assessment/**', '.github/workflows/hermesyf.yml']
+    paths: ['yf_tools/**', 'yf_tests/**', 'deploy-tools/**', 'scripts/yf_healthcheck.py', 'scripts/bootstrap_dependencies.py', 'scripts/mcp_install_config.py', 'deploy/**', 'setup-hermes.sh', 'pm/environments.py', 'install-yufeng.sh', 'install-blitzstrike.sh', 'deploy.sh', 'scripts/deploy_check.sh', 'plugins/yufeng-armor/**', 'skills/security/hermesyf-authorized-assessment/**', '.github/workflows/hermesyf.yml']
 permissions:
   contents: read
 jobs:

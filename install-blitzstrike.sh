@@ -26,6 +26,22 @@ if [ -z "${YF_PYTHON:-}" ]; then
     hermes_apply_env "$ENV_SCRIPT"
     export YF_PYTHON="${PYTHON:-$(command -v python3)}"
 fi
+# Validate profile policy before modifying an existing MCP runtime.
+"$YF_PYTHON" - "$ROOT" "$HERMES_HOME" "$INSTALL_DIR" <<'PY'
+import importlib.util,sys
+from pathlib import Path
+root,home,blitz=map(Path,sys.argv[1:])
+spec=importlib.util.spec_from_file_location('yf_health',root/'scripts/yf_healthcheck.py')
+health=importlib.util.module_from_spec(spec);spec.loader.exec_module(health)
+for p in (home,home/'config.yaml',blitz):health.reject_symlinks(p)
+try:import hermes_yaml as yaml
+except ImportError:import yaml
+p=home/'config.yaml'
+doc=(yaml.safe_load(p.read_text()) or {}) if p.exists() else {}
+e=doc.get('mcp_servers',{}).get('blitzstrike')
+if e is not None and (not isinstance(e,dict) or e.get('enabled',True) is False):
+    raise SystemExit('Existing blitzstrike configuration disabled/invalid; preserved without rebuild')
+PY
 if [ -e "$INSTALL_DIR" ]; then
     git -C "$INSTALL_DIR" rev-parse --is-inside-work-tree >/dev/null
     [ "$(git -C "$INSTALL_DIR" rev-parse --show-toplevel)" = "$(cd "$INSTALL_DIR" && pwd -P)" ] || {
@@ -96,6 +112,15 @@ health = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(health)
 config = {'command': os.environ['BUN'], 'args': [str(blitz / 'dist/index.js'), 'serve', '--mcp'],
           'enabled': True, 'sampling': {'enabled': False}, 'connect_timeout': 30}
+try:
+    import hermes_yaml as yaml
+except ImportError:
+    import yaml
+current = home / 'config.yaml'
+health.reject_symlinks(current)
+old_document = yaml.safe_load(current.read_text()) if current.exists() else {}
+from scripts.mcp_install_config import merged_config
+config = merged_config((old_document or {}).get('mcp_servers', {}).get('blitzstrike'), config)
 # Probe before persisting. No interactive 'save anyway' branch exists here.
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     checked = health.check_mcp(config, health.probe_mcp)
