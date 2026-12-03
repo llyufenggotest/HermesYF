@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "blitzstrike": {
+    "commit": "9d7a6ecba034793fd757899de9a6424339fc9470",
+    "lock_sha256": "56e707c79a178e6e2ae04894bbdc45d053cac14b7f07d0375ae5c547717ea509",
+    "package_sha256": "7006e26162e61cea1e7ffef6567430d54b357ca278a78af529ff3500928f8bc6"
+  },
+  "templates": {
+    "version": "10.5.3",
+    "source": "https://api.github.com/repos/projectdiscovery/nuclei-templates/releases/tags/v10.5.3",
+    "checksum_source": "https://github.com/projectdiscovery/nuclei-templates/releases/download/v10.5.3/nuclei-templates-10.5.3_checksums.txt",
+    "url": "https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v10.5.3.tar.gz",
+    "sha256": "6a4b0670b52c5186391ed41bbe26de5f14a682aa7dc37aa9bec6e896accf2be5",
+    "format": "tar.gz",
+    "tree": "nuclei-templates-10.5.3"
+  },
+  "platforms": [
+    "linux-amd64",
+    "linux-arm64"
+  ],
+  "tools": {
+    "bun": {
+      "version": "1.4.5",
+      "source": "https://api.github.com/repos/oven-sh/bun/releases/451031435",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip",
+          "sha256": "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+          "format": "zip",
+          "member": "bun-linux-x64-baseline/bun"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip",
+          "sha256": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
+          "format": "zip",
+          "member": "bun-linux-aarch64/bun"
+        }
+      }
+    },
+    "nuclei": {
+      "version": "3.11.1",
+      "source": "https://api.github.com/repos/projectdiscovery/nuclei/releases/367195598",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_amd64.zip",
+          "sha256": "ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6",
+          "format": "zip",
+          "member": "nuclei"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_arm64.zip",
+          "sha256": "8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07",
+          "format": "zip",
+          "member": "nuclei"
+        }
+      }
+    },
+    "subfinder": {
+      "version": "2.17.0",
+      "source": "https://api.github.com/repos/projectdiscovery/subfinder/releases/406526961",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_amd64.zip",
+          "sha256": "a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37",
+          "format": "zip",
+          "member": "subfinder"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_arm64.zip",
+          "sha256": "24913d49dddc1d3a5e99a4a7580da5be980959b9415b96f52c4f7f4124392190",
+          "format": "zip",
+          "member": "subfinder"
+        }
+      }
+    },
+    "httpx": {
+      "version": "1.12.0",
+      "source": "https://api.github.com/repos/projectdiscovery/httpx/releases/384760174",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.12.0/httpx_1.12.0_linux_amd64.zip",
+          "sha256": "9d8439e8b6c9aa7d1e2314817a392e00d5178da3af5652f7475f88868f418f76",
+          "format": "zip",
+          "member": "httpx"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/projectdiscovery/httpx/releases/download/v1.12.0/httpx_1.12.0_linux_arm64.zip",
+          "sha256": "fd7b123c1dfbc3d69f19f524e4eebcd6ec06b9a6cbd56813c76f11645197331e",
+          "format": "zip",
+          "member": "httpx"
+        }
+      }
+    },
+    "naabu": {
+      "version": "2.7.0",
+      "source": "https://api.github.com/repos/projectdiscovery/naabu/releases/426356340",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_amd64.zip",
+          "sha256": "0cc77c0ca32d2f519ffbaa7665bb0e7c88c40753ab22f03551d453a1a823e9f0",
+          "format": "zip",
+          "member": "naabu"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/projectdiscovery/naabu/releases/download/v2.7.0/naabu_2.7.0_linux_arm64.zip",
+          "sha256": "e88af9bbfd777e2ffab6f84696747ba74de98fafeda882c078d158a610dbd86e",
+          "format": "zip",
+          "member": "naabu"
+        }
+      }
+    },
+    "mihomo": {
+      "version": "1.19.34",
+      "source": "https://api.github.com/repos/MetaCubeX/mihomo/releases/441332223",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz",
+          "sha256": "2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06",
+          "format": "gz",
+          "member": "mihomo"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-arm64-v1.19.34.gz",
+          "sha256": "daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f",
+          "format": "gz",
+          "member": "mihomo"
+        }
+      }
+    },
+    "go": {
+      "version": "1.27.4",
+      "source": "https://go.dev/dl/?mode=json",
+      "assets": {
+        "linux-amd64": {
+          "url": "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz",
+          "sha256": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
+          "format": "tar.gz",
+          "member": "go/bin/go",
+          "tree": "go"
+        },
+        "linux-arm64": {
+          "url": "https://go.dev/dl/go1.27.4.linux-arm64.tar.gz",
+          "sha256": "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92",
+          "format": "tar.gz",
+          "member": "go/bin/go",
+          "tree": "go"
+        }
+      }
+    }
+  }
+}

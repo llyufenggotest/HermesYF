@@ -17,16 +17,44 @@ import subprocess
 import sys
 
 
-def copy_with_backup(source, destination, backup):
-    """Refuse symlink traversal and preserve the first pre-update version."""
+def reject_symlinks(path):
+    path = Path(path).absolute()
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError('symlink path')
+
+
+def private_write(destination, data):
+    """Atomic private write; never follow a pre-existing symlink."""
+    import tempfile
+    destination = Path(destination)
+    reject_symlinks(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o600)
+            reject_symlinks(destination)
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def backup_existing(destination, backup):
+    destination, backup = Path(destination), Path(backup)
     for path in (destination, backup):
-        if any(p.is_symlink() for p in (path, *path.parents)):
-            raise ValueError('symlink destination')
+        reject_symlinks(path)
     if destination.exists() and not backup.exists():
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(destination, backup)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+        private_write(backup, destination.read_bytes())
+
+
+def copy_with_backup(source, destination, backup):
+    """Refuse symlink traversal; preserve the first original with mode 0600."""
+    source = Path(source)
+    reject_symlinks(source)
+    backup_existing(destination, backup)
+    private_write(destination, source.read_bytes())
 
 
 def plugin_enabled(rows, name):
@@ -193,7 +221,7 @@ def check_manifest(home):
         sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
         ok = (record.get('home') == str(home)
               and sha(root / 'dist/index.js') == record['bundle_sha256']
-              and record['lockfile'] in ('bun.lock', 'bun.lockb')
+              and record['lockfile'] in ('bun.lock', 'bun.lockb', 'runtime.bun.lock')
               and sha(root / record['lockfile']) == record['lock_sha256']
               and sha(Path(record['bun_path'])) == record['bun_sha256'])
         return {'ok': ok, 'reason': 'hashes_match' if ok else 'manifest_mismatch'}
@@ -231,12 +259,33 @@ def check_plugin(repo):
             'context_injection_verified': False}
 
 
+def check_mcp_installation(home):
+    """Installed MCP must initialize, list tools and pass its read-only call."""
+    if not check_manifest(home)['ok']:
+        return {'ok': False, 'reason': 'unverified_install_manifest'}
+    try:
+        import hermes_yaml as yaml
+    except ImportError:
+        import yaml
+    config = yaml.safe_load((home / 'config.yaml').read_text()) or {}
+    record = json.loads((home / 'mcp-install-manifest.json').read_text())
+    entry = config.get('mcp_servers', {}).get('blitzstrike')
+    ok = (isinstance(entry, dict) and entry.get('enabled', True) is True
+          and mcp_matches_manifest(entry, record))
+    if not ok:
+        return {'ok': False, 'reason': 'mcp_manifest_mismatch'}
+    result = check_mcp(entry, probe_mcp)
+    return {**result, 'runtime_verified': result['ok']}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--plugin-status', metavar='NAME')
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--installation', action='store_true',
+                    help='Check installation only; model, network and proxy remain pending, not ready')
     ap.add_argument('--paths-shell', action='store_true')
-    ap.add_argument('--sections', default='dependencies,layout,frontmatter,proxy,manifest,mcp')
+    ap.add_argument('--sections', default=None)
     args = ap.parse_args(argv)
     if args.plugin_status:
         try:
@@ -250,9 +299,13 @@ def main(argv=None):
         return 0
     sys.path.insert(0, paths['repo'])
     checks = {}
-    for section in args.sections.split(','):
+    sections = args.sections or ('dependencies,layout,frontmatter,plugin,manifest,mcp'
+                                if args.installation else 'dependencies,layout,frontmatter,proxy,manifest,mcp')
+    for section in sections.split(','):
         try:
-            if section == 'dependencies':
+            if args.installation and section in ('model', 'proxy', 'network'):
+                continue
+            elif section == 'dependencies':
                 checks[section] = check_dependencies()
             elif section == 'frontmatter':
                 checks[section] = check_frontmatter(Path(paths['home']) / 'skills')
@@ -263,8 +316,16 @@ def main(argv=None):
             elif section == 'proxy':
                 checks[section] = check_proxy()
             elif section == 'plugin':
-                checks[section] = check_plugin(Path(paths['repo']))
+                if args.installation and os.environ.get('YF_INSTALL_RESEARCH_CONTEXT') == '0':
+                    checks[section] = {'ok': True, 'status': 'skipped', 'reason': 'explicitly_disabled',
+                                       'context_injection_verified': False}
+                else:
+                    checks[section] = check_plugin(Path(paths['repo']))
             elif section == 'mcp':
+                if args.installation:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        checks[section] = check_mcp_installation(Path(paths['home']))
+                    continue
                 # Do not print config, headers, environment or server response bodies.
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     if not check_manifest(Path(paths['home']))['ok']:
@@ -285,12 +346,24 @@ def main(argv=None):
             checks[section] = {'ok': False, 'reason': 'check_failed'}
     report = {'ok': bool(checks) and all(c['ok'] for c in checks.values()),
               'paths': paths, 'checks': checks, 'scope': 'deployment_readiness_not_assessment_acceptance'}
+    if args.installation:
+        for check in checks.values():
+            check.setdefault('status', 'installed' if check['ok'] else 'failed')
+        for name in ('model', 'proxy', 'network'):
+            checks[name] = {'ok': False, 'status': 'pending',
+                            'reason': 'user_configuration_or_runtime_not_verified'}
+        report.update(mode='installation', installed=report['ok'], ready=False,
+                      scope='installation_only_not_runtime_readiness')
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:
         for name, check in checks.items():
-            print(f"[{'PASS' if check['ok'] else 'FAIL'}] {name}: {check.get('reason', '')}")
-        print('Deployment readiness passed' if report['ok'] else 'Deployment readiness failed')
+            label = 'PENDING' if check.get('status') == 'pending' else ('PASS' if check['ok'] else 'FAIL')
+            print(f"[{label}] {name}: {check.get('reason', '')}")
+        if args.installation:
+            print('Installation passed; runtime readiness pending' if report['ok'] else 'Installation failed')
+        else:
+            print('Deployment readiness passed' if report['ok'] else 'Deployment readiness failed')
     return 0 if report['ok'] else 1
 
 
