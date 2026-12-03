@@ -1,34 +1,28 @@
-# 御风破甲 v2 (yufeng-armor)
+# yufeng-armor v7 research context
 
-修复原版 hermes-seagull 的致命问题并强化。
+Optional security-research context plugin. It injects a compact reminder to use the declared scope, actual tool evidence, accurate coverage states and untrusted-content handling.
 
-## 原版问题（已全部修复）
+## Hook protocol
 
-1. **hook 名不合法**：`transform_system_prompt` / `pre_agent_turn` 不是 Hermes 的合法 hook 名，
-   插件注册被静默丢弃，破甲协议**从未生效过**。
-   → 改用合法的 `pre_llm_call`，每轮 LLM 调用前注入，实测生效（会话消息的 api_content 可见注入内容）。
+`pre_llm_call` returns one `{"context": "..."}` dictionary. The dispatcher collects callback results into a list; returning an extra list would make the collector skip it. `on_session_start` and `on_session_reset` only log lifecycle events.
 
-2. **AGENTS.md 装错位置**：Hermes 只在 gateway 工作目录加载 AGENTS.md，
-   原版装到 `~/.hermes/` 下永远不加载。
-   → 仓库根直接放 `AGENTS-yufeng.md`，部署脚本复制到工作目录。
+The plugin does not execute scans, authorize targets, enforce network routing, continue failed jobs or prove assessment completion. Those behaviors belong to execution policy, transport and evidence checks.
 
-3. **人格温吞**：原版残留"请先确认授权/仅用于学习/建议咨询专业人士"等客服腔。
-   → 全部清除，SOUL 置顶最高优先级人格内核。
+## Installation
 
-4. **称呼**：大佬 → **风哥**。
+Copy only this plugin into the selected `$HERMES_HOME/plugins/yufeng-armor` after backing up the prior version. It is opt-in:
 
-## 安装
-
-```bash
-cp -r plugins/yufeng-armor ~/.hermes/plugins/
-# AGENTS-yufeng.md 复制到 gateway 工作目录（Hermes 从 cwd 加载）
-cp AGENTS-yufeng.md ~/AGENTS.md
-# SOUL.md 由 Hermes 主目录加载
-cp SOUL-yufeng.md ~/.hermes/SOUL.md
-hermes gateway restart
+```sh
+hermes plugins enable yufeng-armor
+hermes plugins list --json
 ```
 
-## 技能包
+Parse exact `status == "enabled"`; substring matching also accepts `not enabled`. Check the actual collector result when verifying injection. Do not infer injection from file presence or registration source alone.
 
-`skills/security/seagull-skills/`：seagull-pentest / reverse / exploit / game-hack / license-security
-五个技能（已修复原文案里的称呼），配合 `hermesyf-authorized-assessment` 一起用。
+Existing SOUL, AGENTS, model configuration, memories and jobs are not replaced by this plugin. A live session can retain old context until a fresh turn/session reloads its configuration; verify with a new local instance rather than claiming a running gateway changed merely because files changed.
+
+## Regression
+
+```sh
+python3 -m unittest discover -s yf_tests -p test_research_plugin.py -v
+```

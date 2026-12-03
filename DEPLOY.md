@@ -1,5 +1,18 @@
 # 部署与更新
 
+> 当前固定版本部署：`deploy.sh` 要求 `HERMESYF_REF`、`BLITZSTRIKE_REF`（完整提交 SHA）、`BUN_VERSION`、`BUN_SHA256`；先准备并核验扫描器与代理依赖。缺依赖/MCP不可用会失败，不自动写入凭据或运行远程 Bun installer。`update.sh` 要求 `HERMESYF_REF`，只快进更新，脏工作区拒绝；`--prune` 已停用。安装器保留既有 SOUL/AGENTS/配置与私有记忆，技能/脚本覆盖前备份。下方旧部署记录仅为历史，不作为当前可执行安装命令；当前接口见 `yf_tools/REMEDIATION.md`、`scripts/deploy_check.sh --json` 和各安装器参数。
+
+## 当前单目标入口
+
+```sh
+python3 -m yf_tools.workflow --target https://example.test/ --output-dir /private/new-run --proxy http://127.0.0.1:7890
+python3 -m yf_tools.workflow --target https://example.test/ --output-dir /private/new-run --resume
+```
+
+默认根路径执行 HTTP、指定端口连通性和两项自带只读候选模板；实际覆盖、not_tested、证据和契约交付门分别记录。不是任意目标全面漏洞挖掘的保证。
+
+## 历史部署记录（接口已替换）
+
 ## 首次部署（干净机器）
 
 ```bash

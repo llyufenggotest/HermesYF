@@ -12,10 +12,11 @@
 #   - 风哥更新了仓库，朋友想同步 → 直接跑这个
 #   - 换了台机器已有旧版 → 跑 deploy.sh 全套，或先 clone 再跑本脚本
 # ============================================================================
-set -e
+set -euo pipefail
 
 INSTALL_DIR="${INSTALL_DIR:-/root/HermesYF}"
-HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+export HERMESYF_REPO="$INSTALL_DIR"
+export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 GREEN='\033[0;32m'; CYAN='\033[0;36m'; RED='\033[0;31m'; YELLOW='\033[0;33m'; NC='\033[0m'
 
 DO_MCP=0
@@ -23,7 +24,7 @@ DO_PRUNE=0
 for a in "$@"; do
   case "$a" in
     --mcp)   DO_MCP=1 ;;
-    --prune) DO_PRUNE=1 ;;
+    --prune) printf 'Automatic skill deletion removed; review custom skills separately.\n' >&2; exit 2 ;;
     -h|--help)
       sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
@@ -40,6 +41,11 @@ if [ ! -d "$INSTALL_DIR/.git" ]; then
   exit 1
 fi
 
+[ -z "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=all)" ] || {
+  printf 'Dirty checkout; local changes preserved\n' >&2; exit 1;
+}
+: "${HERMESYF_REF:?Set the reviewed full commit SHA}"
+[[ "$HERMESYF_REF" =~ ^[0-9a-f]{40}$ ]] || { printf 'Invalid HERMESYF_REF\n' >&2; exit 1; }
 SKILL_DIR="$HERMES_HOME/skills"
 before=$(find "$SKILL_DIR" -name SKILL.md 2>/dev/null | wc -l)
 old_rev=$(cd "$INSTALL_DIR" && git rev-parse --short HEAD)
@@ -48,8 +54,9 @@ old_rev=$(cd "$INSTALL_DIR" && git rev-parse --short HEAD)
 echo -e "${CYAN}☤ HermesYF 更新${NC}"
 echo -e "${CYAN}→${NC} 拉取 origin/main ..."
 cd "$INSTALL_DIR"
-git fetch origin --quiet
-git reset --hard origin/main --quiet
+git fetch origin "$HERMESYF_REF" --quiet
+git merge-base --is-ancestor HEAD "$HERMESYF_REF" || { printf 'Non fast-forward update refused\n' >&2; exit 1; }
+git merge --ff-only "$HERMESYF_REF" --quiet
 new_rev=$(git rev-parse --short HEAD)
 echo -e "${GREEN}✓${NC} 代码 $old_rev → $new_rev"
 
@@ -84,6 +91,7 @@ if [ "$DO_MCP" -eq 1 ]; then
 fi
 
 # ---------- 汇总 ----------
+bash "$INSTALL_DIR/scripts/deploy_check.sh" --json
 after=$(find "$SKILL_DIR" -name SKILL.md 2>/dev/null | wc -l)
 echo ""
 echo -e "${GREEN}✓ 更新完成${NC}"
@@ -95,5 +103,4 @@ else
   echo -e "  工具   ${YELLOW}/root/pentest/kickoff.py 缺失${NC}"
 fi
 echo ""
-echo "重启网关后生效（在网关外部的 shell 里执行）："
-echo "  hermes gateway restart"
+echo "No gateway restart performed; verify a fresh local instance before changing running sessions."
