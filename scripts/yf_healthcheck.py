@@ -130,7 +130,17 @@ def resolve_paths():
     return {'repo': str(repo), 'home': str(home), 'tools': str(tools)}
 
 
-def check_dependencies(which=shutil.which, run=subprocess.run):
+def dependency_binary(name):
+    """Prefer the installed Go scanner over the unrelated Python httpx client."""
+    if name in ('httpx', 'subfinder', 'nuclei', 'naabu'):
+        candidate = Path.home() / 'go' / 'bin' / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which(name)
+
+
+def check_dependencies(which=None, run=subprocess.run):
+    which = dependency_binary if which is None else which
     results = {}
     for name, flags in DEPENDENCIES.items():
         binary = which(name)
