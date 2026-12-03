@@ -25,32 +25,49 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import ipaddress
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
-import time
+import tempfile
+import stat
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
 GOBIN = Path("/root/go/bin")
 RECON_BASE = Path(os.environ.get("HERMES_RECON_BASE", "/root/apks/recon"))
-DOMAIN_RE = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$")
+
+
+def _repo_root() -> Path:
+    """Resolve source checkout or explicit deployed-script repository setting."""
+    configured = os.environ.get('HERMESYF_REPO')
+    candidates = [Path(configured).expanduser()] if configured else list(Path(__file__).resolve().parents)
+    for candidate in candidates:
+        root = candidate.resolve()
+        if (root / 'yf_tools/scope.py').is_file() and (root / 'yf_tools/task_contract.py').is_file():
+            return root
+    raise SystemExit('无法定位 HermesYF 仓库；部署脚本请设置 HERMESYF_REPO 为实际仓库路径')
 
 
 def _clean_domain(raw: str) -> str:
-    """只接受域名或 IPv4。目标字符串会进路径，`../..` 之类必须在这里挡住。"""
-    d = (raw or "").strip().rstrip(".").lower()
-    if not d or len(d) > 253:
-        raise SystemExit(f"域名不合法: {raw!r}")
-    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", d):
-        return d
-    if not DOMAIN_RE.match(d) or ".." in d:
-        raise SystemExit(f"域名不合法: {raw!r}（只接受 a.b.c 形式或 IPv4）")
-    return d
+    """Accept a bare IDNA domain or IP, never a URL/path as output dirname."""
+    sys.path.insert(0, str(_repo_root()))
+    from yf_tools.scope import normalize_host
+    value = (raw or '').strip()
+    try:
+        address = ipaddress.ip_address(value)
+        if '%' not in value:
+            return address.compressed
+    except ValueError:
+        pass
+    host = normalize_host(value)
+    if host and '.' in host and not any(c in value for c in '/:@?#\\'):
+        return host
+    raise SystemExit(f'域名或 IP 不合法: {raw!r}')
 
 
 def _norm_egress(value: str) -> str:
@@ -71,8 +88,14 @@ def run(cmd: list[str], timeout: int, env: dict | None = None, quiet: bool = Tru
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                            env={**os.environ, **(env or {})})
         return p.returncode, p.stdout or "", p.stderr or ""
-    except subprocess.TimeoutExpired:
-        return 124, "", f"timeout {timeout}s"
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or ""
+        err = exc.stderr or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        return 124, out, f"{err}\ntimeout {timeout}s"
     except FileNotFoundError:
         return 127, "", f"{cmd[0]} not found"
 
@@ -104,11 +127,14 @@ def main() -> int:
     proxy = "" if args.no_proxy else args.proxy
 
     # 契约是硬约束：侦察不能绕开任务范围、出口和禁打清单
+    cdata = {}
     if args.contract:
         try:
             cdata = json.loads(Path(args.contract).read_text(encoding="utf-8"))
         except Exception as exc:
             raise SystemExit(f"契约读不了: {exc}")
+        if not isinstance(cdata, dict) or cdata.get("kind") != "yf_task_contract":
+            raise SystemExit("契约格式无效，拒绝执行")
         st = str(cdata.get("state") or "")
         if st not in ("ready", "running"):
             raise SystemExit(f"契约 state={st!r}，只有 ready/running 可以执行")
@@ -135,33 +161,74 @@ def main() -> int:
             if s_host != e_host:
                 raise SystemExit(
                     f"--socks5 {args.socks5} 与契约 egress {c_egress} 不是同一个出口主机，拒绝执行")
-        forbidden = [str(x).strip().lower() for x in (cdata.get("forbidden") or []) if str(x).strip()]
-        for f in forbidden:
-            if domain == f or domain.endswith("." + f.lstrip("*.")):
-                raise SystemExit(f"{domain} 命中契约 forbidden: {f}")
-        try:
-            sys.path.insert(0, os.environ.get("HERMESYF_REPO", "/root/HermesYF"))
-            from yf_tools.assessment_run import _target_allowed
-        except Exception as exc:
-            # 范围校验器加载不了就一个包都不发：宁可停，也不能在没校验范围的情况下扫
-            raise SystemExit(f"无法加载范围校验器，拒绝执行: {exc}")
-        scope = cdata.get("scope") or []
-        if not scope:
-            raise SystemExit("契约没有 scope，拒绝执行")
-        if not _target_allowed(domain, scope):
-            raise SystemExit(f"{domain} 不在契约 scope 内: {scope}")
+    repo = _repo_root()
+    try:
+        sys.path.insert(0, str(repo))
+        from yf_tools.scope import normalize_host, target_allowed, target_forbidden
+    except Exception as exc:
+        raise SystemExit(f"无法加载范围校验器，拒绝执行: {exc}")
+    scope = cdata.get("scope") if args.contract else [domain, '*.' + domain]
+    forbidden = cdata.get("forbidden", []) if args.contract else []
+    if not isinstance(scope, list) or not scope:
+        raise SystemExit("契约没有有效 scope，拒绝执行")
+    if not isinstance(forbidden, list):
+        raise SystemExit("契约 forbidden 不是列表，拒绝执行")
+    for entry in scope + forbidden:
+        if not isinstance(entry, str) or not entry.strip():
+            raise SystemExit(f"无效范围条目: {entry!r}")
+        value = entry.strip()
+        if "://" not in value and "/" in value:
+            try:
+                ipaddress.ip_network(value, strict=False)
+            except ValueError:
+                raise SystemExit(f"无效 CIDR: {entry!r}")
+        elif not normalize_host(value[2:] if value.startswith("*.") else value):
+            raise SystemExit(f"无效范围 host: {entry!r}")
 
-    outdir.mkdir(parents=True, exist_ok=True)
+    def rejection(target: str) -> str:
+        if not normalize_host(target):
+            return 'invalid_host'
+        if target_forbidden(target, forbidden):
+            return 'forbidden'
+        if not target_allowed(target, scope):
+            return 'outside_scope'
+        return ''
 
-    summary: dict = {"domain": domain, "started": datetime.now().isoformat(timespec="seconds"),
-                     "steps": {}, "tools": {}, "errors": []}
+    if reason := rejection(domain):
+        raise SystemExit(f"{domain} 被范围校验拒绝: {reason}")
+
+    outdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    outdir.chmod(0o700)
+
+    summary: dict = {"kind": "recon_pipeline_run", "schema_version": 1, "domain": domain, "started": datetime.now().isoformat(timespec="seconds"),
+                     "steps": {}, "tools": {}, "errors": [], "rejected": []}
     errors: list[str] = summary["errors"]
+    artifacts = set()
+
+    def write_artifact(name: str, content: str) -> None:
+        target = outdir / name
+        if target.is_symlink() or (target.exists() and not stat.S_ISREG(target.lstat().st_mode)):
+            raise SystemExit(f'产物不是普通文件: {target}')
+        fd, tmp = tempfile.mkstemp(prefix='.' + name, dir=outdir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        artifacts.add(name)
 
     def fail(msg: str) -> None:
         errors.append(msg)
         print(f"  !! {msg}")
 
     def note(step: str, **kw):
+        bad = kw.get("error") or kw.get("rc", 0) != 0 or kw.get("invalid_records", 0) > 0
+        kw["status"] = "failed" if bad else ("skipped" if kw.get("skipped") else "completed")
         summary["steps"][step] = kw
         print(f"  [{step}] " + "  ".join(f"{k}={v}" for k, v in kw.items()))
 
@@ -170,7 +237,15 @@ def main() -> int:
     # 1. 子域
     subs: list[str] = []
     subs_file = outdir / "subs.txt"
-    if not args.skip_sub:
+    try:
+        ipaddress.ip_address(domain)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip:
+        write_artifact("subs.txt", "")
+        note("subdomains", count=0, skipped=True, reason="IP has no subdomains")
+    elif not args.skip_sub:
         sf = tool("subfinder")
         if not sf:
             fail("subfinder 缺失，跳过子域枚举（后续只有主域）")
@@ -178,18 +253,39 @@ def main() -> int:
         else:
             env = {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy} if proxy else {}
             rc, so, se = run([sf, "-d", domain, "-all", "-silent", "-timeout", "10"], args.timeout, env)
+            write_artifact("subfinder.stdout.txt", so)
+            write_artifact("subfinder.stderr.txt", se)
             subs = sorted({l.strip().lower() for l in so.splitlines() if l.strip()})
-            subs_file.write_text("\n".join(subs) + ("\n" if subs else ""), encoding="utf-8")
+            write_artifact("subs.txt", "\n".join(subs) + ("\n" if subs else ""))
             if rc != 0:
                 fail(f"subfinder 退出码 {rc}: {se.strip().splitlines()[-1][:80] if se.strip() else ''}")
             note("subdomains", count=len(subs), rc=rc, err=se.strip().splitlines()[-1][:80] if se.strip() else "")
-    elif subs_file.is_file():
-        subs = [l.strip() for l in subs_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+    elif subs_file.exists() or subs_file.is_symlink():
+        if subs_file.is_symlink() or not stat.S_ISREG(subs_file.lstat().st_mode):
+            raise SystemExit(f'缓存不是普通文件: {subs_file}')
+        cached = subs_file.read_text(encoding='utf-8')
+        write_artifact('subs.txt', cached)
+        subs = [l.strip() for l in cached.splitlines() if l.strip()]
         note("subdomains", count=len(subs), source="cached")
+    else:
+        fail('--skip-sub 但 subs.txt 缓存不存在')
+        note('subdomains', count=0, error='cache missing')
 
-    hosts = sorted(set(subs) | {domain})
-    (outdir / "hosts.txt").write_text("\n".join(hosts) + "\n", encoding="utf-8")
+    hosts = set()
+    for candidate in sorted(set(subs) | {domain}):
+        reason = rejection(candidate)
+        if reason:
+            summary['rejected'].append({'target': candidate, 'reason': reason, 'stage': 'discovery'})
+        else:
+            hosts.add(normalize_host(candidate))
+    hosts = sorted(hosts)
+    write_artifact("hosts.txt", "\n".join(hosts) + "\n")
     note("hosts", total=len(hosts))
+    write_artifact("scope-manifest.json", json.dumps({
+        "kind": "recon_scope_manifest", "schema_version": 1,
+        "scope": scope, "forbidden": forbidden, "accepted": hosts,
+        "rejected": summary["rejected"],
+    }, ensure_ascii=False, indent=1))
 
     # 2/3. 存活 + 指纹
     hx = tool("httpx")
@@ -204,30 +300,51 @@ def main() -> int:
         if proxy:
             cmd += ["-http-proxy", proxy]
         rc, so, se = run(cmd, args.timeout)
-        for line in so.splitlines():
+        write_artifact('httpx.stdout.txt', so)
+        write_artifact('httpx.stderr.txt', se)
+        invalid_records = 0
+        for number, line in enumerate(so.splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
             try:
-                live.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-        (outdir / "live.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in live),
-                                           encoding="utf-8")
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError('record is not an object')
+                url = record.get('url')
+                code = record.get('status_code')
+                techs = record.get('tech', [])
+                if not isinstance(url, str) or not url.lower().startswith(('http://', 'https://')):
+                    raise ValueError('missing HTTP URL')
+                if type(code) is not int or not 100 <= code <= 599:
+                    raise ValueError('invalid status_code')
+                if not isinstance(techs, list) or any(not isinstance(t, str) or not t for t in techs):
+                    raise ValueError('invalid tech list')
+                for field in ('url', 'input'):
+                    if field == 'input' and field not in record:
+                        continue
+                    target = record[field]
+                    if not isinstance(target, str) or rejection(target) or normalize_host(target) not in hosts:
+                        raise ValueError(f'{field} is not an approved input host')
+                live.append(record)
+            except (json.JSONDecodeError, ValueError) as exc:
+                invalid_records += 1
+                fail(f'httpx line {number}: {exc}')
+        write_artifact("live.jsonl", "\n".join(json.dumps(x, ensure_ascii=False) for x in live))
         urls = sorted({x.get("url") or x.get("input", "") for x in live if x.get("url") or x.get("input")})
-        (outdir / "live.txt").write_text("\n".join(urls) + "\n", encoding="utf-8")
+        write_artifact("live.txt", "\n".join(urls) + "\n")
         tech = Counter()
         for x in live:
             for t in (x.get("tech") or []):
                 tech[t] += 1
-        (outdir / "tech.txt").write_text(
-            "\n".join(f"{t}\t{n}" for t, n in tech.most_common()) + ("\n" if tech else ""), encoding="utf-8")
+        write_artifact("tech.txt",
+            "\n".join(f"{t}\t{n}" for t, n in tech.most_common()) + ("\n" if tech else ""))
         codes = Counter(str(x.get("status_code")) for x in live)
         if rc != 0:
             fail(f"httpx 退出码 {rc}: {se.strip().splitlines()[-1][:80] if se.strip() else ''}")
         elif not live:
             fail("httpx 没有任何存活结果（0 行）—— 可能全站挂了，也可能参数/代理不对")
-        note("live", count=len(live), codes=dict(codes.most_common(6)),
+        note("live", count=len(live), invalid_records=invalid_records, codes=dict(codes.most_common(6)),
              techs=len(tech), rc=rc,
              err=se.strip().splitlines()[-1][:80] if se.strip() else "")
 
@@ -243,12 +360,33 @@ def main() -> int:
             fail("--ports 需要显式 --socks5（不猜端口映射），已跳过端口扫描")
             note("ports", error="socks5 not specified")
         else:
+            # Rebuild from approved memory, never trust a prior tool's file writes.
+            if any(rejection(h) for h in hosts):
+                raise SystemExit('端口输入范围校验失败')
+            write_artifact('hosts.txt', '\n'.join(hosts) + '\n')
             cmd = [nb, "-list", str(outdir / "hosts.txt"), "-top-ports", "100", "-silent",
                    "-rate", "500", "-timeout", "1500"]
             cmd += ["-proxy", args.socks5]
             rc, so, se = run(cmd, args.timeout)
-            (outdir / "ports.txt").write_text(so, encoding="utf-8")
-            note("ports", lines=len(so.splitlines()), rc=rc,
+            write_artifact('naabu.stdout.txt', so)
+            write_artifact('naabu.stderr.txt', se)
+            port_lines, invalid_records = [], 0
+            for number, line in enumerate(so.splitlines(), 1):
+                if not line.strip():
+                    continue
+                value = line.strip()
+                host, sep, port = value.rpartition(':')
+                if (not sep or not port.isdecimal() or not 1 <= int(port) <= 65535
+                        or not normalize_host(value) or rejection(value)
+                        or normalize_host(value) not in hosts):
+                    invalid_records += 1
+                    fail(f'naabu line {number}: invalid or unapproved host:port')
+                else:
+                    port_lines.append(value)
+            write_artifact("ports.txt", '\n'.join(port_lines) + ('\n' if port_lines else ''))
+            if rc != 0:
+                fail(f"naabu 退出码 {rc}: {se.strip()[-160:]}")
+            note("ports", lines=len(port_lines), invalid_records=invalid_records, rc=rc,
                  err=se.strip().splitlines()[-1][:80] if se.strip() else "")
 
     # 5. 收尾
@@ -258,36 +396,45 @@ def main() -> int:
         if p:
             rc, so, _ = run([p, "-version"], 10)
             summary["tools"][t] = (so.splitlines()[0][:60] if so else "installed")
-    (outdir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    def publish_summary() -> None:
+        summary['status'] = 'completed_with_errors' if errors else 'completed'
+        summary['exit_code'] = 1 if errors else 0
+        summary['artifacts'] = sorted(artifacts | {'summary.json'})
+        summary['artifact_paths'] = [str(outdir / name) for name in summary['artifacts']]
+        write_artifact('summary.json', json.dumps(summary, ensure_ascii=False, indent=1))
 
-    print(f"\n产物目录 {outdir}")
-    for f in sorted(outdir.iterdir()):
-        print(f"  {f.name:<14} {f.stat().st_size:>10,} B")
-    if errors:
-        print(f"\n!! {len(errors)} 个错误（侦察不完整，不要当成已完成）")
-        for e in errors:
-            print("   -", e)
-
-    # 6. 登记进任务契约（可选）
-    if args.contract:
-        repo = os.environ.get("HERMESYF_REPO", "/root/HermesYF")
-        registered, failed_reg = 0, []
-        for f in ("live.jsonl", "live.txt", "tech.txt", "hosts.txt", "summary.json"):
-            fp = outdir / f
-            if not fp.is_file():
-                continue
-            pr = subprocess.run([sys.executable, "-m", "yf_tools.task_contract", "evidence",
-                                 args.contract, "--path", str(fp), "--kind", "recon"],
+    def register(name: str) -> bool:
+        fp = outdir / name
+        try:
+            pr = subprocess.run([sys.executable, '-m', 'yf_tools.task_contract', 'evidence',
+                                 str(Path(args.contract).resolve()), '--path', str(fp), '--kind', 'recon'],
                                 cwd=repo, capture_output=True, text=True, timeout=30)
-            if pr.returncode == 0:
-                registered += 1
-            else:
-                failed_reg.append(f"{f}: {(pr.stderr or '').strip()[:80]}")
-        if failed_reg:
-            fail("契约登记失败: " + "; ".join(failed_reg))
-            print(f"登记 {registered} 个，失败 {len(failed_reg)} 个")
-        else:
-            print(f"已登记进契约（{registered} 个文件）: {args.contract}")
+            if pr.returncode:
+                raise ValueError(f'rc={pr.returncode}: {(pr.stderr or "").strip()[:160]}')
+            recorded = json.loads(Path(args.contract).read_text(encoding='utf-8'))
+            digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+            if not any(e.get('path') == str(fp) and e.get('sha256') == digest
+                       for e in recorded.get('evidence', [])):
+                raise ValueError('read-back missing matching path/hash')
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            fail(f'契约登记失败 {name}: {exc}')
+            return False
+
+    # Summary is finalized after all other evidence, then registered last.
+    if args.contract:
+        for name in sorted(artifacts):
+            register(name)
+    publish_summary()
+    if args.contract and not register('summary.json'):
+        publish_summary()
+        # If the first summary registration transiently failed, bind final bytes.
+        if not register('summary.json'):
+            publish_summary()
+
+    print(f'\n产物目录 {outdir}')
+    for name in sorted(artifacts):
+        print(f'  {name:<20} {(outdir / name).stat().st_size:>10,} B')
     return 1 if errors else 0
 
 

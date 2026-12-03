@@ -12,7 +12,8 @@ Design
 * State machine: draft -> ready -> running -> verify -> delivered, plus blocked/failed/stopped.
 * Evidence entries carry path + sha256 + timestamp, so a later reader can prove the bytes are
   the ones that were produced (a pointer alone rots).
-* Findings are tri-state: observed (saw it) / candidate (needs review) / confirmed (reproduced).
+* Findings are tri-state: observed / candidate / confirmed (explicit human review claim).
+  Attestation schema/hash checks are not automatic technical reproduction or identity proof.
 * close() refuses to deliver when evidence is missing, a hash no longer matches, or a promised
   deliverable was never produced — "the workflow ran" is not "the task is done".
 
@@ -30,12 +31,16 @@ CLI
 from __future__ import annotations
 
 import argparse
+import copy
+import fcntl
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from pathlib import Path
 
 OPERATIONS = ("read_only", "low_impact", "active", "validation")
@@ -71,35 +76,101 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _atomic_write(path: Path, data: dict) -> None:
+def _atomic_write(path: Path, data: dict, exclusive: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1, sort_keys=True)
             fh.write("\n")
-        os.replace(tmp, path)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if exclusive:
+            try:
+                os.link(tmp, path)
+            except FileExistsError as exc:
+                raise ContractError(f"contract already exists: {path}") from exc
+        else:
+            os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
+def _contract_path(path: str | Path) -> Path:
+    """Canonicalize lexical aliases, rejecting symlinks before resolving them."""
+    raw = Path(path).expanduser().absolute()
+    cursor = Path(raw.anchor)
+    for component in raw.parts[1:]:
+        cursor = cursor / component
+        if cursor.is_symlink():
+            raise ContractError(f"contract path contains symlink: {cursor}")
+    return raw.resolve()
+
+
+@contextmanager
+def transaction(path: str | Path, *, initial: dict | None = None):
+    """Hold a per-canonical-path advisory flock across load, edit and atomic save.
+
+    Successful exit saves changes; exceptions leave the document unchanged. Pass
+    initial=new(...) only for exclusive creation. The stable .lock sidecar is
+    never unlinked: locking the replaced JSON inode would lose serialization.
+    All cooperating writers must use this API, not separate load()/save() calls.
+    """
+    p = _contract_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock = p.with_name(p.name + ".lock")
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise ContractError(f"cannot open contract lock: {lock}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ContractError(f"contract lock is not a regular file: {lock}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Recheck after waiting; another writer may have changed the path.
+        if _contract_path(path) != p:
+            raise ContractError("contract path changed while acquiring lock")
+        if initial is not None:
+            if p.exists():
+                raise ContractError(f"contract already exists: {p}")
+            data = copy.deepcopy(initial)
+        else:
+            data = load(p)
+        before = copy.deepcopy(data)
+        yield data
+        if initial is not None:
+            data["updated_at"] = _now()
+            _atomic_write(p, data, exclusive=True)
+        elif data != before:
+            save(p, data)
+    finally:
+        os.close(fd)
+
+
+def create(path: str | Path, data: dict) -> None:
+    """Publish an initial contract without replacing any existing document."""
+    with transaction(path, initial=data):
+        pass
+
+
 def load(path: str | Path) -> dict:
-    p = Path(path)
+    p = _contract_path(path)
     if not p.is_file():
         raise ContractError(f"contract not found: {p}")
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ContractError(f"contract is not valid JSON: {exc}") from exc
-    if data.get("kind") != "yf_task_contract":
+    if not isinstance(data, dict) or data.get("kind") != "yf_task_contract":
         raise ContractError("not a yf_task_contract document")
     return data
 
 
 def save(path: str | Path, data: dict) -> None:
+    """Low-level atomic save; use transaction() for read-modify-write isolation."""
     data["updated_at"] = _now()
-    _atomic_write(Path(path), data)
+    _atomic_write(_contract_path(path), data)
 
 
 def new(target: str, operation: str = "active", task: str = "") -> dict:
@@ -152,17 +223,33 @@ def set_state(data: dict, new_state: str, force: bool = False) -> dict:
     return data
 
 
-_SNAPSHOT_FIELDS = ("target", "scope", "forbidden", "egress", "egress_socks5",
+_SNAPSHOT_FIELDS = ("target", "operation", "task", "scope", "forbidden", "egress", "egress_socks5",
                     "deliverables", "evidence", "findings", "coverage")
 
 
 def _snapshot_fields(data: dict) -> dict:
-    return {k: data.get(k) for k in _SNAPSHOT_FIELDS}
+    return copy.deepcopy({k: data.get(k) for k in _SNAPSHOT_FIELDS})
 
 
 def _snapshot_hash(data: dict) -> str:
     blob = json.dumps(_snapshot_fields(data), sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _verify_snapshots(data: dict) -> list[str]:
+    problems = []
+    if data.get("state") == "delivered":
+        if data.get("snapshot_sha256") != _snapshot_hash(data):
+            problems.append("delivered snapshot_sha256 mismatch or missing")
+    snapshots = data.get("delivered_snapshots", [])
+    if not isinstance(snapshots, list):
+        return problems + ["delivered_snapshots is not a list"]
+    for index, snapshot in enumerate(snapshots):
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("content"), dict):
+            problems.append(f"delivered snapshot[{index}] invalid content")
+        elif snapshot.get("sha256") != _snapshot_hash(snapshot["content"]):
+            problems.append(f"delivered snapshot[{index}] hash mismatch")
+    return problems
 
 
 def reopen(data: dict, reason: str = "") -> dict:
@@ -173,6 +260,9 @@ def reopen(data: dict, reason: str = "") -> dict:
     """
     if data.get("state") != "delivered":
         raise ContractError(f"只有 delivered 才能 reopen（当前 {data.get('state')}）")
+    problems = _verify_snapshots(data)
+    if problems:
+        raise ContractError("; ".join(problems))
     snap = {
         "at": data.get("delivered_at") or _now(),
         "sha256": data.get("snapshot_sha256") or _snapshot_hash(data),
@@ -249,6 +339,106 @@ def add_finding(data: dict, fid: str, status: str, note: str = "", target: str =
     return data
 
 
+def _attestation_problems(item: dict, evidence: dict) -> list[str]:
+    """Check a human claim's schema/bindings, not its technical truth or identity."""
+    record = item.get("verification")
+    prefix = f"finding {item.get('id')} verification/manual attestation"
+    if not isinstance(record, dict):
+        return [prefix + " missing"]
+    if not (record.get("version") == 1 and record.get("method") == "manual_attestation"
+            and record.get("outcome") == "human_reviewed"
+            and record.get("automatic_verification") is False
+            and record.get("identity_authenticated") is False
+            and record.get("finding_id") == item.get("id")
+            and record.get("target") == item.get("target")):
+        return [prefix + " invalid schema/binding (not automatic reproduction)"]
+    for field in ("reviewer", "source", "statement", "at"):
+        if not isinstance(record.get(field), str) or not record[field].strip():
+            return [prefix + f" missing {field}"]
+    try:
+        if datetime.fromisoformat(record["at"]).utcoffset() is None:
+            raise ValueError("timestamp needs timezone")
+    except ValueError:
+        return [prefix + " invalid timestamp"]
+    positive = record.get("reproduction_evidence_id")
+    negative = record.get("negative_control_evidence_id")
+    ids = item.get("evidence_ids") or []
+    if not (isinstance(positive, str) and isinstance(negative, str)
+            and positive in ids and negative not in ids
+            and positive in evidence and negative in evidence):
+        return [prefix + " requires separate positive and negative evidence ids"]
+    hashes = record.get("evidence_sha256")
+    if not isinstance(hashes, dict) or set(hashes) != set(ids) | {negative}:
+        return [prefix + " evidence hash bindings missing"]
+    problems = []
+    for ident, digest in hashes.items():
+        ev = evidence.get(ident)
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or not ev or digest != ev.get("sha256")):
+            problems.append(prefix + f" evidence hash mismatch: {ident}")
+            continue
+        try:
+            if _sha256(Path(ev.get("path", ""))) != digest:
+                problems.append(prefix + f" evidence bytes changed: {ident}")
+        except (OSError, ValueError, TypeError):
+            problems.append(prefix + f" evidence unreadable: {ident}")
+    if evidence[positive].get("sha256") == evidence[negative].get("sha256"):
+        problems.append(prefix + " positive/negative evidence have identical bytes")
+    return problems
+
+
+def attest_finding(data: dict, fid: str, *, reviewer: str, source: str, statement: str,
+                   reproduction_evidence_id: str, negative_control_evidence_id: str) -> dict:
+    """Record an attributed manual review, without changing finding status.
+
+    Reviewer/source are operator declarations, not authenticated identities. This
+    validates evidence hashes and schema only; it does not execute a technical
+    verifier or establish that the claimed vulnerability actually reproduced.
+    """
+    _assert_mutable(data)
+    item = next((item for item in data.get("findings", []) if item.get("id") == fid), None)
+    if item is None:
+        raise ContractError(f"finding not found: {fid}")
+    record = {
+        "version": 1, "method": "manual_attestation", "outcome": "human_reviewed",
+        "automatic_verification": False, "identity_authenticated": False,
+        "reviewer": reviewer, "source": source, "statement": statement, "at": _now(),
+        "finding_id": fid, "target": item.get("target"),
+        "reproduction_evidence_id": reproduction_evidence_id,
+        "negative_control_evidence_id": negative_control_evidence_id,
+    }
+    evidence = {entry.get("id"): entry for entry in data.get("evidence", [])}
+    ids = set(item.get("evidence_ids") or []) | {negative_control_evidence_id}
+    record["evidence_sha256"] = {ident: evidence.get(ident, {}).get("sha256") for ident in ids}
+    proposed = dict(item, verification=record)
+    problems = _attestation_problems(proposed, evidence)
+    if problems:
+        raise ContractError("; ".join(problems))
+    item["verification"] = record
+    data.setdefault("history", []).append({"at": _now(), "event": "manual_attestation",
+                                           "finding_id": fid, "reviewer": reviewer, "source": source})
+    return data
+
+
+def _plan_ids(cov: dict) -> list[str]:
+    items = cov.get("planned_items")
+    if not isinstance(items, list) or not items:
+        raise ContractError("coverage.planned_items needs explicit plan ids")
+    ids = [item.get("id") if isinstance(item, dict) else None for item in items]
+    if any(not isinstance(ident, str) or not ident.strip() for ident in ids):
+        raise ContractError("planned_items ids must be nonempty strings")
+    if len(set(ids)) != len(ids) or len(ids) != cov.get("planned"):
+        raise ContractError("planned_items do not match planned count/unique ids")
+    return [str(ident) for ident in ids]
+
+
+def _assert_plan_member(cov: dict, task_id: str) -> None:
+    # Legacy callers may still build a numeric plan; verify refuses it at delivery.
+    if "planned_items" in cov and task_id not in _plan_ids(cov):
+        raise ContractError(f"id not in planned_items: {task_id}")
+
+
 def add_done(data: dict, task_id: str, evidence_ids: list, note: str = "") -> dict:
     """登记一个「已完成」的计划项，必须带结果证据。
 
@@ -268,6 +458,9 @@ def add_done(data: dict, task_id: str, evidence_ids: list, note: str = "") -> di
         raise ContractError(f"evidence id 不存在: {missing}（已登记: {sorted(known)}）")
     cov = data.setdefault("coverage", {"planned": 0, "done": 0, "skipped": []})
     items = cov.setdefault("done_items", [])
+    _assert_plan_member(cov, task_id)
+    if any(i.get("id") == task_id for i in _skipped_items(cov)):
+        raise ContractError(f"done/skip overlap: {task_id}")
     if any(i.get("id") == task_id for i in items):
         raise ContractError(f"done id 重复: {task_id}")
     planned = int(cov.get("planned") or 0)
@@ -301,6 +494,9 @@ def add_skipped(data: dict, task_id: str, reason: str) -> dict:
     if not task_id or not reason:
         raise ContractError("skip 需要 --id 和 --reason（缺原因等于没说）")
     cov = data.setdefault("coverage", {"planned": 0, "done": 0, "skipped": []})
+    _assert_plan_member(cov, task_id)
+    if any(i.get("id") == task_id for i in cov.get("done_items", [])):
+        raise ContractError(f"done/skip overlap: {task_id}")
     items = _skipped_items(cov)
     cov["skipped"] = items
     if any(i.get("id") == task_id for i in items):
@@ -331,9 +527,108 @@ def set_coverage(data: dict, planned: int | None = None, done: int | None = None
     return data
 
 
+_RUNTIME_PLAN_FIELDS = ("target", "task_type", "policy_sha256", "attempt_id")
+
+
+def _runtime_done_problems(plan: dict, done: dict, evidence: dict) -> list[str]:
+    """Re-read executor result bindings; generic manual ledger items have no spec.
+
+    This checks recorded execution identity/status, not vulnerability reproduction
+    or cryptographic authenticity of the executor. A partially specified runtime
+    plan is rejected rather than silently downgraded to a generic ledger item.
+    """
+    # Reserved empty fields alone are a generic manual ledger. Declaring a
+    # target/type or either nonempty runtime discriminator opts into strict checks.
+    if (not plan.get("policy_sha256") and not plan.get("attempt_id")
+            and "target" not in plan and "task_type" not in plan):
+        return []
+    prefix = f"runtime done {done.get('id')}"
+    if any(not isinstance(plan.get(field), str) or not plan[field].strip()
+           for field in _RUNTIME_PLAN_FIELDS):
+        return [prefix + " incomplete plan binding"]
+    digest = plan["policy_sha256"]
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        return [prefix + " invalid policy_sha256"]
+    problems = []
+    for eid in done.get("evidence_ids") or []:
+        ev = evidence.get(eid)
+        if not ev:
+            problems.append(prefix + f" unknown evidence: {eid}")
+            continue
+        try:
+            path = Path(ev.get("path", ""))
+            # Parse the exact bytes whose digest was registered, not a second read.
+            blob = path.read_bytes()
+            if hashlib.sha256(blob).hexdigest() != ev.get("sha256"):
+                raise ValueError("evidence hash mismatch")
+            result = json.loads(blob)
+            if not isinstance(result, dict):
+                raise ValueError("result is not an object")
+        except (OSError, ValueError, TypeError) as exc:
+            problems.append(prefix + f" invalid result {eid}: {exc}")
+            continue
+        expected = {"target": plan["target"], "task_type": plan["task_type"],
+                    "effective_policy_sha256": digest, "attempt_id": plan["attempt_id"]}
+        for key, value in expected.items():
+            if result.get(key) != value:
+                problems.append(prefix + f" {eid} {key} differs from planned_items")
+        if result.get("status") not in ("observed", "completed"):
+            problems.append(prefix + f" {eid} status is not observed/completed")
+    return problems
+
+
+def _ledger_schema_problems(data: dict) -> list[str]:
+    problems = []
+    coverage = data.get("coverage")
+    if not isinstance(coverage, dict):
+        return ["coverage must be an object"]
+    for field in ("planned", "done"):
+        if type(coverage.get(field)) is not int:
+            problems.append(f"coverage.{field} must be an integer")
+    for field in ("done_items", "skipped"):
+        items = coverage.get(field, [])
+        if not isinstance(items, list):
+            problems.append(f"coverage.{field} must be a list")
+            continue
+        for item in items:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()):
+                problems.append(f"coverage.{field} needs object entries with nonempty string ids")
+                continue
+            if field == "done_items":
+                ids = item.get("evidence_ids")
+                if not isinstance(ids, list) or any(not isinstance(eid, str) for eid in ids):
+                    problems.append("done_items evidence_ids must be a list of strings")
+            elif not isinstance(item.get("reason"), str):
+                problems.append("skipped reason must be a string")
+    for field in ("evidence", "findings"):
+        items = data.get(field, [])
+        if not isinstance(items, list):
+            problems.append(f"{field} must be a list")
+            continue
+        ids = []
+        for item in items:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()):
+                problems.append(f"{field} entries need nonempty string ids")
+                continue
+            ids.append(item["id"])
+            if field == "evidence":
+                if not isinstance(item.get("path"), str):
+                    problems.append("evidence path must be a string")
+            else:
+                refs = item.get("evidence_ids", [])
+                if not isinstance(refs, list) or any(not isinstance(eid, str) for eid in refs):
+                    problems.append("finding evidence_ids must be a list of strings")
+        if len(set(ids)) != len(ids):
+            problems.append(f"duplicate {field} ids")
+    return problems
+
+
 def verify(data: dict) -> list[str]:
-    """Return the list of unmet conditions. Empty list = the contract can be delivered."""
-    problems: list[str] = []
+    """Validate delivery ledger/bindings, not automatic technical reproduction."""
+    problems: list[str] = _verify_snapshots(data)
+    schema_problems = _ledger_schema_problems(data)
+    if schema_problems:
+        return problems + schema_problems
 
     if data.get("state") not in ("verify", "delivered"):
         problems.append(f"state is {data.get('state')}, expected verify before delivery")
@@ -362,6 +657,7 @@ def verify(data: dict) -> list[str]:
             problems.append(
                 f"finding {item.get('id')} 标了 confirmed 但没绑定 evidence_ids（无法证明是这个洞的证据）")
             continue
+        problems.extend(_attestation_problems(item, ev_by_id))
         for eid in ids:
             ev = ev_by_id.get(eid)
             if not ev:
@@ -387,14 +683,36 @@ def verify(data: dict) -> list[str]:
             "coverage.planned 未登记：没有计划项就不能证明做过测试，"
             "至少登记 1 项（task_contract coverage <契约> --planned N）")
     done_items = cov.get("done_items") or []
-    if done > 0 and len(done_items) != done:
+    if len(done_items) != done:
         problems.append(
             f"coverage.done={done} 但只登记了 {len(done_items)} 个完成项；"
             f"done 必须由 task_contract done 逐项登记（不能用数字冒充）")
     for i, it in enumerate(done_items):
         if not (it.get("evidence_ids") or []):
             problems.append(f"done_items[{i}] ({it.get('id')}) 没绑定结果证据")
+        for eid in it.get('evidence_ids') or []:
+            if eid not in ev_by_id:
+                problems.append(f"done_items[{i}] unknown evidence id: {eid}")
+    done_ids = [it.get('id') for it in done_items]
+    if len(set(done_ids)) != len(done_ids):
+        problems.append('duplicate done plan ids')
+    try:
+        plan_ids = set(_plan_ids(cov))
+    except ContractError as exc:
+        problems.append(str(exc))
+        plan_ids = set()
     skipped = _skipped_items(cov)
+    skipped_ids = {item.get('id') for item in skipped}
+    if set(done_ids) & skipped_ids:
+        problems.append('done/skip overlap in planned_items')
+    if set(done_ids) | skipped_ids != plan_ids:
+        problems.append('done/skip must cover exactly planned_items')
+    raw_plans = cov.get('planned_items')
+    plans = {item['id']: item for item in (raw_plans if isinstance(raw_plans, list) else [])
+             if isinstance(item, dict) and isinstance(item.get('id'), str)}
+    for done_item in done_items:
+        if done_item.get('id') in plans:
+            problems.extend(_runtime_done_problems(plans[done_item['id']], done_item, ev_by_id))
     if skipped:
         ids = [s.get("id") for s in skipped]
         dup = {i for i in ids if ids.count(i) > 1}
@@ -414,6 +732,8 @@ def verify(data: dict) -> list[str]:
                 f"skipped {len(skipped)}, unexplained {unexplained}"
             )
 
+    if not data.get('deliverables'):
+        problems.append('no deliverable recorded')
     registered = {str(Path(ev.get("path", "")).resolve()): ev for ev in data.get("evidence") or []}
     for name in data.get("deliverables", []):
         want = Path(str(name)).expanduser()
@@ -488,9 +808,19 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_f.add_argument("--target", default="")
     p_f.add_argument("--evidence", default="", help="证据 ID，逗号分隔（confirmed 必填），如 E1,E2")
 
+    p_attest = sub.add_parser("attest", help="record a manual review claim, not automatic reproduction")
+    p_attest.add_argument("file")
+    p_attest.add_argument("--id", required=True)
+    p_attest.add_argument("--reviewer", required=True)
+    p_attest.add_argument("--source", required=True)
+    p_attest.add_argument("--statement", required=True)
+    p_attest.add_argument("--reproduction-evidence", required=True)
+    p_attest.add_argument("--negative-control-evidence", required=True)
+
     p_c = sub.add_parser("coverage", help="record planned/done/skipped")
     p_c.add_argument("file")
     p_c.add_argument("--planned", type=int, default=None)
+    p_c.add_argument("--planned-id", action="append", default=None, help="explicit manual plan id (repeatable)")
     p_c.add_argument("--done", type=int, default=None)
     p_c.add_argument("--skipped", action="append", default=None)
 
@@ -522,14 +852,23 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv if argv is not None else sys.argv[1:])
-
     if args.cmd == "new":
-        data = new(args.target, args.operation, args.task)
-        save(args.out, data)
-        print(json.dumps({"created": args.out, "state": data["state"]}, ensure_ascii=False))
+        with transaction(args.out, initial=new(args.target, args.operation, args.task)) as data:
+            result = {"created": args.out, "state": data["state"]}
+        print(json.dumps(result, ensure_ascii=False))
         return 0
+    with transaction(args.file) as data:
+        return _main_locked(args, data)
 
-    data = load(args.file)
+
+def _main_locked(args: argparse.Namespace, data: dict) -> int:
+
+    if args.cmd == "attest":
+        attest_finding(data, args.id, reviewer=args.reviewer, source=args.source,
+                       statement=args.statement, reproduction_evidence_id=args.reproduction_evidence,
+                       negative_control_evidence_id=args.negative_control_evidence)
+        print("manual attestation recorded; finding status unchanged; no automatic verification")
+        return 0
 
     if args.cmd == "set":
         _assert_mutable(data)
@@ -543,19 +882,16 @@ def main(argv: list[str] | None = None) -> int:
             data["egress_socks5"] = args.egress_socks5
         if args.deliverable:
             data["deliverables"] = list(args.deliverable)
-        save(args.file, data)
         print("updated")
         return 0
 
     if args.cmd == "state":
         set_state(data, args.state)
-        save(args.file, data)
         print(f"state={data['state']}")
         return 0
 
     if args.cmd == "evidence":
         add_evidence(data, args.path, args.kind, args.note)
-        save(args.file, data)
         last = (data.get("evidence") or [])[-1]
         print(f"{last.get('id')}  {Path(last.get('path','')).name}  "
               f"{last.get('bytes')}B  sha256={str(last.get('sha256'))[:12]}")
@@ -564,32 +900,36 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "finding":
         ids = [x.strip() for x in (args.evidence or "").split(",") if x.strip()]
         add_finding(data, args.id, args.status, args.note, args.target, ids)
-        save(args.file, data)
         print(f"findings={len(data['findings'])}")
         return 0
 
     if args.cmd == "coverage":
+        if args.planned_id is not None:
+            _assert_mutable(data)
+            ids = args.planned_id
+            if any(not ident.strip() for ident in ids) or len(set(ids)) != len(ids):
+                raise ContractError("planned ids must be nonempty and unique")
+            if args.planned is not None and args.planned != len(ids):
+                raise ContractError("planned count differs from --planned-id count")
+            data['coverage']['planned_items'] = [{'id': ident} for ident in ids]
+            args.planned = len(ids)
         set_coverage(data, args.planned, args.done, args.skipped)
-        save(args.file, data)
         print(json.dumps(data["coverage"], ensure_ascii=False))
         return 0
 
     if args.cmd == "done":
         ids = [x.strip() for x in (args.evidence or "").split(",") if x.strip()]
         add_done(data, args.id, ids, args.note)
-        save(args.file, data)
         print(f"done={data['coverage']['done']}/{data['coverage'].get('planned') or '?'}")
         return 0
 
     if args.cmd == "reopen":
         reopen(data, args.reason)
-        save(args.file, data)
         print("reopened -> running")
         return 0
 
     if args.cmd == "skip":
         add_skipped(data, args.id, args.reason)
-        save(args.file, data)
         print(f"skipped={len(_skipped_items(data['coverage']))}")
         return 0
 
@@ -605,7 +945,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "close":
         data = close(data)
-        save(args.file, data)
         if data["unmet"]:
             print(f"NOT DELIVERED ({len(data['unmet'])} unmet):")
             for p in data["unmet"]:

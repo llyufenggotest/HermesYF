@@ -25,7 +25,8 @@ class HTTPBaselineTests(unittest.TestCase):
         cls.server.shutdown(); cls.server.server_close(); cls.thread.join()
     def policy(self):
         return {'targets':['127.0.0.1'], 'exclude':[], 'allowed_tests':['http_baseline'],
-                'requests_per_second':1, 'http_ports':[self.port]}
+                'requests_per_second':1, 'http_ports':[self.port],
+                'http_paths':['/','/redirect','/busy'], 'allow_direct_loopback':True}
     def test_cli_artifact_end_to_end(self):
         from datetime import datetime, timezone, timedelta
         from pathlib import Path
@@ -110,7 +111,7 @@ class HTTPBaselineTests(unittest.TestCase):
         from yf_tools.http_baseline import inspect
         from yf_tools.assessment_plan import PlanError
         p=self.policy(); p['http_ports']=[1]
-        with patch('urllib.request.OpenerDirector.open') as send:
+        with patch('socket.socket.connect') as send:
             with self.assertRaises(PlanError): inspect(p, f'http://127.0.0.1:{self.port}/')
             send.assert_not_called()
     def test_dns_hosts_require_explicit_address_map(self):

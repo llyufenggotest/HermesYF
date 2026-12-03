@@ -1,66 +1,118 @@
-#!/bin/bash
-# Blitz Strike MCP 一键部署
-# 关键：代码走 main 分支，绝不拉 tag/release —— GitHub Release 长期停在 v1.0.0，
-#       实际发版走 npm（2.4.x），main 分支 HEAD 与 npm publish 同步。
-set -e
-
-# setup-hermes.sh 把 hermes 发布到 ~/.local/bin 但只写进 .bashrc，
-# 非登录 shell 的 PATH 里没有 —— 显式补上，否则 hermes mcp add 找不到命令。
-export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
-
-INSTALL_DIR="${BLITZ_DIR:-/opt/blitzstrike}"
-REPO="https://github.com/shinthink/blitzstrike.git"
-
-echo "=== Blitz Strike MCP 部署 ==="
-
-# 1. bun（blitzstrike 运行时）
-BUN="$HOME/.bun/bin/bun"
-if ! command -v bun >/dev/null 2>&1 && [ ! -x "$BUN" ]; then
-    echo "→ 安装 bun..."
-    # 固定版本才可复现；不设 BUN_VERSION 时跟随上游 latest（记录到安装清单里，事后能查）
-    if [ -n "${BUN_VERSION:-}" ]; then
-        curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
-    else
-        curl -fsSL https://bun.sh/install | bash
-    fi
-    BUN="$HOME/.bun/bin/bun"
+#!/usr/bin/env bash
+# Pinned local Bun + immutable Git revision; no remote installer execution.
+set -euo pipefail
+umask 077
+ROOT="${HERMESYF_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+export HERMESYF_REPO="$ROOT" HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/go/bin:$PATH"
+INSTALL_DIR="${BLITZ_DIR:-$HERMES_HOME/blitzstrike}"
+export BLITZ_DIR="$INSTALL_DIR"
+: "${BLITZSTRIKE_REF:?Set a reviewed full commit SHA}"
+: "${BUN_VERSION:?Set exact preinstalled Bun version; automatic installation is not supported}"
+: "${BUN_SHA256:?Set reviewed SHA256 of the preinstalled Bun executable}"
+[[ "$BUN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { printf 'Invalid BUN_SHA256\n' >&2; exit 1; }
+[[ "$BLITZSTRIKE_REF" =~ ^[0-9a-f]{40}$ ]] || { printf 'Invalid BLITZSTRIKE_REF\n' >&2; exit 1; }
+BUN="$(command -v bun)" || { printf 'Missing Bun; no runtime was installed\n' >&2; exit 1; }
+export BUN
+printf '%s  %s\n' "$BUN_SHA256" "$BUN" | sha256sum -c - >/dev/null
+[ "$("$BUN" --version)" = "$BUN_VERSION" ] || { printf 'Bun version mismatch\n' >&2; exit 1; }
+if [ -z "${YF_PYTHON:-}" ]; then
+    . "$ROOT/scripts/_activation.sh"
+    ENV_SCRIPT="$(hermes_compose_env "$ROOT" sh)"
+    hermes_apply_env "$ENV_SCRIPT"
+    export YF_PYTHON="${PYTHON:-$(command -v python3)}"
 fi
-if [ ! -x "$BUN" ]; then
-    BUN="$(command -v bun)"
-fi
-[ -x "$BUN" ] || { echo "✗ bun 安装失败，跳过 Blitz Strike"; exit 1; }
-echo "✓ bun: $BUN"
-
-# 2. clone / 更新 main 分支
-if [ -d "$INSTALL_DIR/.git" ]; then
-    echo "→ 更新 blitzstrike（git pull main）..."
-    git -C "$INSTALL_DIR" pull --ff-only origin main 2>/dev/null || \
-        echo "  （拉取失败，沿用现有代码）"
+if [ -e "$INSTALL_DIR" ]; then
+    git -C "$INSTALL_DIR" rev-parse --is-inside-work-tree >/dev/null
+    [ "$(git -C "$INSTALL_DIR" rev-parse --show-toplevel)" = "$(cd "$INSTALL_DIR" && pwd -P)" ] || {
+        printf 'Destination is not a repository root\n' >&2; exit 1;
+    }
+    [ -z "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=all)" ] || {
+        printf 'Dirty BlitzStrike checkout; preserving local changes\n' >&2; exit 1;
+    }
 else
-    echo "→ 克隆 blitzstrike ${BLITZSTRIKE_REF:-main}..."
-    rm -rf "$INSTALL_DIR"
-    git clone --depth 1 --branch "${BLITZSTRIKE_REF:-main}" "$REPO" "$INSTALL_DIR"
+    git clone --no-checkout https://github.com/shinthink/blitzstrike.git "$INSTALL_DIR"
 fi
-
-# 安装清单：记下实际拿到的提交和 bun 版本，事后可复现/比对
-{
-  echo "blitzstrike $(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null) ref=${BLITZSTRIKE_REF:-main} at=$(date -Iseconds)"
-  echo "bun $("$BUN" --version 2>/dev/null)"
-} >> "${HERMES_HOME:-$HOME/.hermes}/mcp-install-manifest.txt" 2>/dev/null || true
-
-# 3. 依赖 + build
+git -C "$INSTALL_DIR" fetch origin "$BLITZSTRIKE_REF"
+git -C "$INSTALL_DIR" checkout --detach "$BLITZSTRIKE_REF"
+[ "$(git -C "$INSTALL_DIR" rev-parse HEAD)" = "$BLITZSTRIKE_REF" ]
 cd "$INSTALL_DIR"
-"$BUN" install
+LOCK=''
+for candidate in bun.lock bun.lockb; do
+    if git ls-files --error-unmatch "$candidate" >/dev/null 2>&1; then LOCK="$candidate"; break; fi
+done
+[ -n "$LOCK" ] || { printf 'Pinned source has no tracked Bun lockfile\n' >&2; exit 1; }
+export BLITZ_LOCK="$LOCK"
+"$BUN" install --frozen-lockfile
 "$BUN" build src/index.ts --outdir dist --target node --format esm --external playwright-core
-
-# 4. 注册 MCP（已存在则跳过）
-if hermes mcp list 2>/dev/null | grep -q "blitzstrike"; then
-    echo "✓ blitzstrike MCP 已注册，跳过"
-else
-    printf 'Y\n' | hermes mcp add blitzstrike --command "$BUN" --args "$INSTALL_DIR/dist/index.js" serve --mcp
-    echo "✓ blitzstrike MCP 已注册（188 工具）"
-fi
-
-echo
-echo "=== Blitz Strike 部署完成 ==="
-echo "重启 gateway 后生效: hermes gateway restart"
+[ -s dist/index.js ]
+cd "$ROOT"
+"$YF_PYTHON" - <<'PY'
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+root = Path(os.environ['HERMESYF_REPO'])
+sys.path.insert(0, str(root))
+home = Path(os.environ['HERMES_HOME'])
+blitz = Path(os.environ['BLITZ_DIR']).resolve()
+home.mkdir(parents=True, exist_ok=True)
+spec = importlib.util.spec_from_file_location('yf_health', root / 'scripts/yf_healthcheck.py')
+health = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(health)
+config = {'command': os.environ['BUN'], 'args': [str(blitz / 'dist/index.js'), 'serve', '--mcp'],
+          'enabled': True, 'sampling': {'enabled': False}, 'connect_timeout': 30}
+# Probe before persisting. No interactive 'save anyway' branch exists here.
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    checked = health.check_mcp(config, health.probe_mcp)
+if not checked['ok']:
+    raise SystemExit('MCP handshake/tools/read-only status call failed; not registered')
+from hermes_cli.mcp_config import _save_mcp_server
+backup = Path(tempfile.mkdtemp(prefix='mcp-backup.', dir=home))
+current = home / 'config.yaml'
+if current.exists():
+    shutil.copy2(current, backup / 'config.yaml')
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    saved = _save_mcp_server('blitzstrike', config)
+if not saved:
+    raise SystemExit('MCP config save failed')
+# Read the exact persisted record, then re-probe it; a successful save is not
+# acceptance. Values and MCP response bodies are not printed.
+try:
+    import hermes_yaml as yaml
+except ImportError:
+    import yaml
+entry = yaml.safe_load(current.read_text()).get('mcp_servers', {}).get('blitzstrike')
+if entry != config:
+    raise SystemExit('MCP config readback mismatch')
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    checked = health.check_mcp(entry, health.probe_mcp)
+if not checked['ok']:
+    raise SystemExit('Persisted MCP configuration failed verification')
+sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+manifest = {'schema': 1, 'blitzstrike_commit': subprocess.check_output(['git', '-C', str(blitz), 'rev-parse', 'HEAD'], text=True).strip(),
+            'blitzstrike_dir': str(blitz), 'bun_path': os.environ['BUN'],
+            'bun_version': os.environ['BUN_VERSION'], 'bun_sha256': sha(Path(os.environ['BUN'])),
+            'lockfile': os.environ['BLITZ_LOCK'], 'lock_sha256': sha(blitz / os.environ['BLITZ_LOCK']),
+            'bundle_sha256': sha(blitz / 'dist/index.js'), 'mcp': checked,
+            'hermes_commit': subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip(),
+            'dependencies': health.check_dependencies(), 'home': str(home), 'repo': str(root)}
+fd, temp = tempfile.mkstemp(prefix='mcp-manifest.', dir=home)
+previous_manifest = home / 'mcp-install-manifest.json'
+if previous_manifest.exists():
+    shutil.copy2(previous_manifest, backup / 'mcp-install-manifest.json')
+with os.fdopen(fd, 'w') as stream:
+    json.dump(manifest, stream, indent=2, sort_keys=True)
+os.replace(temp, home / 'mcp-install-manifest.json')
+if not health.check_manifest(home)['ok']:
+    raise SystemExit('Manifest readback failed')
+print('MCP enabled, initialize/tools/status verified; manifest recorded')
+PY
+printf 'No gateway restart performed.\n'

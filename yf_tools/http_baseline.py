@@ -16,7 +16,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def inspect(policy, target):
+def inspect(policy, target, *, deadline_monotonic=None):
     plan = build_plan(policy, target)
     if 'http_baseline' not in [t['type'] for t in plan['tasks']]:
         raise PlanError('http_baseline not approved')
@@ -35,23 +35,17 @@ def inspect(policy, target):
         raise PlanError('explicit http_ports list required')
     if port not in ports:
         raise PlanError('port not approved')
-    if address is None:
-        try:
-            with head(policy, plan['host'], port, url.scheme, url.path or '/') as response:
-                return observation(response)
-        except (OSError, http.client.HTTPException):
-            return transport_error()
-    # Disable ambient proxy routing; default TLS verification remains enabled.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    req = urllib.request.Request(target, method='HEAD', headers={'User-Agent':'HermesYF-HTTPBaseline/0.1'})
+    if url.path not in ('', '/') and url.path not in policy.get('http_paths', []):
+        raise PlanError('HTTP path not approved')
+    if (url.path or '/') not in policy.get('http_paths', []):
+        raise PlanError('explicit approved http_paths required')
     try:
-        response = opener.open(req, timeout=10)
-    except urllib.error.HTTPError as exc:
-        response = exc
-    except (urllib.error.URLError, OSError):
+        with head(policy, plan['host'], port, url.scheme, url.path or '/', deadline_monotonic=deadline_monotonic) as response:
+            return observation(response)
+    except TimeoutError:
+        return {**transport_error(), "status": "timeout"}
+    except (OSError, http.client.HTTPException):
         return transport_error()
-    with response:
-        return observation(response)
 
 
 def transport_error():

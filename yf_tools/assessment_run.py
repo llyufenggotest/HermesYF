@@ -38,6 +38,20 @@ from yf_tools.pinned_http import approved_addresses
 TASK_TYPES = {'http_baseline', 'port_scan', 'template_scan'}
 
 
+def selected_tasks(policy, tasks=None):
+    """Select the declared plan, never silently collapse it to an HTTP probe."""
+    declared = policy.get('allowed_tests', []) if isinstance(policy, dict) else []
+    chosen = list(dict.fromkeys(declared if tasks is None else tasks)) if isinstance(declared if tasks is None else tasks, list) else []
+    if not chosen:
+        raise PlanError('tasks must be a non-empty list')
+    unsupported = [t for t in chosen if not isinstance(t, str) or t not in TASK_TYPES]
+    if unsupported:
+        raise PlanError('unsupported task types: %s' % unsupported)
+    if any(t not in declared for t in chosen):
+        raise PlanError('requested task not in allowed_tests')
+    return chosen
+
+
 def check_window(policy):
     try:
         start = datetime.fromisoformat(policy['window_start'])
@@ -119,17 +133,7 @@ def validate(policy, targets, tasks=None):
     if type(limit) is not int or limit < 1 or not isinstance(targets, list) or not 0 < len(targets) <= limit:
         raise PlanError('target count outside max_targets')
     
-    # Default to http_baseline only for backward compatibility
-    if tasks is None:
-        tasks = ['http_baseline']
-    
-    if not isinstance(tasks, list) or not tasks:
-        raise PlanError('tasks must be a non-empty list')
-    
-    # Validate task types
-    for task in tasks:
-        if task not in TASK_TYPES:
-            raise ValueError(f'unknown task type: {task}')
+    tasks = selected_tasks(policy, tasks)
     
     # Validate policy has required fields for each task type
     if 'http_baseline' in tasks:
@@ -241,28 +245,53 @@ def _target_allowed(target: str, scopes: list) -> bool:
     支持三种 scope 写法：精确 host、`*.example.com` 通配子域、CIDR。
     前缀匹配会把 `a.com` 和 `a.com.evil.com` 混为一谈，也可能放行 URL 里带路径的变体。
     """
-    host = _host_of(target)
-    if not host:
-        return False
-    for raw in scopes:
-        s = str(raw).strip().lower().rstrip(".")
-        if not s:
-            continue
-        if "/" in s:                      # CIDR
-            try:
-                if ipaddress.ip_address(host) in ipaddress.ip_network(s, strict=False):
-                    return True
-            except ValueError:
-                continue
-            continue
-        if s.startswith("*."):            # 通配子域（不含裸域）
-            base = s[1:]                  # ".example.com"
-            if host.endswith(base) and host != base.lstrip("."):
-                return True
-            continue
-        if host == s:                     # 精确
-            return True
-    return False
+    from yf_tools.scope import target_allowed
+    return target_allowed(target, scopes)
+
+
+def task_identity(target, task_type, policy_sha256='', attempt_id=''):
+    spec = {'target': target, 'task_type': task_type, 'policy_sha256': policy_sha256,
+            'attempt_id': attempt_id}
+    return '%s:%s' % (task_type, _payload_digest(spec)[:28])
+
+
+def _prepare_contract_tasks(path, targets, tasks, policy_sha256='', attempt_id=''):
+    from yf_tools import task_contract as tc
+    with tc.transaction(path) as data:
+        cov = data.setdefault('coverage', {})
+        plan_items = cov.setdefault('planned_items', [])
+        known = {item['id'] for item in plan_items}
+        for target in targets:
+            for task in tasks:
+                ident = task_identity(target, task, policy_sha256, attempt_id)
+                if ident not in known:
+                    plan_items.append({'id': ident, 'target': target, 'task_type': task,
+                                       'policy_sha256': policy_sha256, 'attempt_id': attempt_id})
+                    known.add(ident)
+        cov['planned'] = max(int(cov.get('planned') or 0), len(plan_items))
+        if data.get('state') == 'ready':
+            tc.set_state(data, 'running')
+
+
+def _record_contract_result(path, target, task_type, result):
+    """Publish immutable per-attempt evidence and register successful plan items."""
+    from yf_tools import task_contract as tc
+    from yf_tools.report_artifact import save as publish
+    import uuid
+    path = Path(path)
+    evidence_dir = path.parent / (path.stem + '.evidence')
+    evidence_dir.mkdir(mode=0o700, exist_ok=True)
+    evidence_file = evidence_dir / ('result-' + uuid.uuid4().hex + '.json')
+    publish(evidence_file, result)
+    with tc.transaction(path) as data:
+        tc.add_evidence(data, str(evidence_file), kind='raw', note='executor result; not independent vulnerability validation')
+        eid = data['evidence'][-1]['id']
+        ident = task_identity(target, task_type, result.get('effective_policy_sha256', ''), result.get('attempt_id', ''))
+        if result.get('status') in ('observed', 'completed'):
+            if not any(item.get('id') == ident for item in data['coverage'].get('done_items', [])):
+                tc.add_done(data, ident, [eid])
+        else:
+            data.setdefault('attempt_errors', []).append({'task_id': ident, 'evidence_id': eid, 'status': result.get('status')})
 
 
 def run(policy, targets, tasks=None, contract=None):
@@ -282,13 +311,13 @@ def run(policy, targets, tasks=None, contract=None):
         - failed_count: Total failed tasks
         - unprocessed_count: Count of tasks not executed
     """
-    # Default to http_baseline only for backward compatibility
-    if tasks is None:
-        tasks = ['http_baseline']
+    tasks = selected_tasks(policy, tasks)
+    policy = dict(policy)
     
     # Validate before execution
     validate(policy, targets, tasks)
 
+    _c = {}
     # A contract, when supplied, is the structured form of "what this run may touch".
     # Enforce it here: advice in a prompt cannot stop a scanner, a scope check can.
     if contract:
@@ -314,14 +343,9 @@ def run(policy, targets, tasks=None, contract=None):
             raise ScopeViolation('contract has no scope; refusing to scan')
 
         # forbidden 优先于 scope：显式排除的目标即使落在 scope 内也不放过
-        _forbidden = [str(x).strip().lower().rstrip('.') for x in (_c.get('forbidden') or []) if str(x).strip()]
-        bad = []
-        for tg in targets:
-            h = _host_of(tg)
-            for f in _forbidden:
-                if h == f or h.endswith('.' + f.lstrip('*.')) or (f.startswith('*.') and h.endswith(f[1:])):
-                    bad.append(tg)
-                    break
+        from yf_tools.scope import target_forbidden
+        _forbidden = _c.get('forbidden') or []
+        bad = [tg for tg in targets if target_forbidden(tg, _forbidden)]
         if bad:
             raise ScopeViolation('targets match contract forbidden list: %s'
                                  % ', '.join(str(x) for x in bad))
@@ -333,11 +357,43 @@ def run(policy, targets, tasks=None, contract=None):
 
     # Bind every report to what it actually ran against: target_index alone cannot prove
     # which asset a result belongs to once the list is reordered or the file is lost.
+    input_policy_sha256 = _payload_digest(policy)
     binding = {
-        'policy_sha256': _payload_digest(policy),
+        'input_policy_sha256': input_policy_sha256,
+        'policy_sha256': input_policy_sha256,
         'targets_sha256': _payload_digest(list(targets)),
         'targets': list(targets),
+        'planned_tasks': list(dict.fromkeys(policy['allowed_tests'])),
+        'selected_tasks': list(tasks),
+        'omitted_tasks': [t for t in dict.fromkeys(policy['allowed_tests']) if t not in tasks],
+        'coverage_complete': False,
+        'started_at': datetime.now(timezone.utc).isoformat(),
     }
+    if contract:
+        declared_egress = str(_c['egress']).strip()
+        configured = str(policy.get('egress') or '').strip()
+        if configured and configured.rstrip('/') != declared_egress.rstrip('/'):
+            raise ScopeViolation('policy egress conflicts with contract')
+        policy['egress'] = declared_egress
+        if _c.get('egress_socks5'):
+            policy['egress_socks5'] = _c['egress_socks5']
+        policy['_contract_forbidden'] = list(_c.get('forbidden') or [])
+        if _c.get('operation') == 'read_only' and any(t != 'http_baseline' for t in tasks):
+            raise ScopeViolation('read_only contract cannot start active scanner tasks')
+    from yf_tools.scope import target_forbidden
+    denied = list(policy.get('exclude') or []) + list(policy.get('_contract_forbidden') or [])
+    for target in targets:
+        host = _host_of(target)
+        candidates = [host] + list((policy.get('dns_addresses') or {}).get(host) or [])
+        if any(target_forbidden(value, denied) for value in candidates):
+            raise ScopeViolation('target or pinned destination is explicitly forbidden')
+    binding['policy_sha256'] = _payload_digest(policy)
+    binding['effective_policy_sha256'] = binding['policy_sha256']
+    import uuid
+    attempt_id = uuid.uuid4().hex
+    binding['attempt_id'] = attempt_id
+    if contract:
+        _prepare_contract_tasks(contract, targets, tasks, binding['policy_sha256'], attempt_id)
 
     results = []
     next_start = None
@@ -355,7 +411,8 @@ def run(policy, targets, tasks=None, contract=None):
             # Rate limiting
             now = time.monotonic()
             if next_start is not None and now < next_start:
-                time.sleep(next_start - now)
+                window_left = (datetime.fromisoformat(policy['window_end']) - datetime.now(timezone.utc)).total_seconds()
+                time.sleep(max(0, min(next_start - now, window_left)))
                 now = next_start
             
             # Check window before each task
@@ -377,11 +434,28 @@ def run(policy, targets, tasks=None, contract=None):
             
             # Execute task
             result = execute_task(policy, target, task_type)
+            result['effective_policy_sha256'] = binding['policy_sha256']
+            result['attempt_id'] = attempt_id
+            result['task_type'] = task_type
             result['target_index'] = target_index
             result['target'] = target
+            result['finished_at'] = datetime.now(timezone.utc).isoformat()
             results.append(result)
             task_counts[task_type] += 1
             operations_done += 1
+            # A task that finishes after the deadline is partial, not a full success.
+            expired = False
+            try:
+                check_window(policy)
+            except PlanError:
+                expired = True
+                result['status'] = 'window_expired'
+            if contract:
+                _record_contract_result(contract, target, task_type, result)
+            if expired:
+                return {**binding, 'kind': 'unified_assessment_run', 'status': 'window_expired',
+                        'results': results, 'task_counts': task_counts,
+                        'unprocessed_count': total_operations - operations_done}
 
             # A scope violation stops the chain: continuing would scan unapproved addresses.
             if result.get('abort_chain'):
@@ -432,6 +506,8 @@ def run(policy, targets, tasks=None, contract=None):
         'task_counts': task_counts,
         'failed_count': failed_count,
         'unprocessed_count': 0,
+        'coverage_complete': not binding['omitted_tasks'] and failed_count == 0,
+        'finished_at': datetime.now(timezone.utc).isoformat(),
         'vulnerability_verified': False
     }
 

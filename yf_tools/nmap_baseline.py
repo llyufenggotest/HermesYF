@@ -1,184 +1,182 @@
-"""TCP port scan with approved ports via nmap; no NSE/SYN/UDP/credentials."""
+"""Bounded loopback Nmap TCP connect enumeration; no proxy claims/NSE/-sV."""
 import argparse
+import ipaddress
 import json
-import shutil
-import subprocess
-import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
+import re
+import shutil
+import sys
+import time
+import socket
+import xml.etree.ElementTree as ET
+
 from yf_tools.assessment_plan import build_plan, PlanError
+from yf_tools.egress import parse_egress, connect_tcp, TargetRefused
+from yf_tools.execution_io import execution_deadline, remaining, run_bounded, capture_metadata
+from yf_tools.pinned_http import resolve
 
 
-def scan(policy, target):
-    """Execute nmap TCP port scan with policy-approved ports.
-    
-    Args:
-        policy: Policy dict with targets, allowed_tests, port_scan_ports
-        target: Target IP or hostname to scan
-        
-    Returns:
-        Dict with kind='port_scan', status, ports list, vulnerability_verified=False
-    """
+def scan(policy, target, *, deadline_monotonic=None):
     plan = build_plan(policy, target)
-    
-    # Verify port_scan is approved
     if 'port_scan' not in [t['type'] for t in plan['tasks']]:
         raise PlanError('port_scan not approved')
-    
-    # Validate port_scan_ports
     ports = policy.get('port_scan_ports')
-    if not isinstance(ports, list):
-        raise PlanError('port_scan_ports must be a list')
-    if not ports:
-        raise PlanError('port_scan_ports must be nonempty')
-    if not all(isinstance(p, int) and 1 <= p <= 65535 for p in ports):
-        raise PlanError('port_scan_ports must contain valid ports (1-65535)')
-    if len(ports) > 64:
-        raise PlanError('port_scan_ports limited to 64 ports maximum')
-    
-    # Check if nmap is available
+    if not isinstance(ports, list) or not ports or len(ports) > 64 or not all(type(p) is int and 1 <= p <= 65535 for p in ports) or len(set(ports)) != len(ports):
+        raise PlanError('port_scan_ports requires 1..64 unique integer ports')
+    base = {'kind': 'port_scan', 'engine': 'nmap_tcp_connect', 'ports': [],
+            'service_detection': False, 'vulnerability_verified': False}
+    deadline = execution_deadline(policy, max_seconds=150, deadline_monotonic=deadline_monotonic)
+    proxy = parse_egress(policy)
+    try:
+        remaining(deadline)
+    except TimeoutError:
+        return {**base, 'engine': 'proxied_tcp_connect' if proxy else base['engine'], 'status': 'timeout'}
+    if proxy is not None:
+        return _proxied_scan(policy, plan['host'], ports, deadline, base)
+    destinations = resolve(policy, plan['host'], ports[0])
+    addresses = [ipaddress.ip_address(d[3][0]) for d in destinations]
+    if not all((getattr(a, 'ipv4_mapped', None) or a).is_loopback for a in addresses):
+        raise PlanError('direct Nmap restricted to loopback')
     nmap_path = shutil.which('nmap')
     if nmap_path is None:
-        return {
-            'kind': 'port_scan',
-            'status': 'nmap_unavailable',
-            'vulnerability_verified': False
-        }
-    
-    # Build nmap command - no user-controlled flags.
-    port_list = ','.join(str(p) for p in ports)
-    # --max-rate caps packets/sec inside the scan itself: the per-task scheduler only spaces
-    # task starts, so without this a single nmap run floods at its own default speed and
-    # requests_per_second stops meaning anything.
+        return {**base, 'status': 'nmap_unavailable'}
+    address = str(addresses[0])
+    rate = format(float(plan['requests_per_second']), '.12g')
+    cmd = [nmap_path, '-sT', '-Pn', '-n', '--max-retries', '0', '--max-parallelism', '1',
+           '--max-rate', rate, '-p', ','.join(str(p) for p in ports), '-oX', '-',
+           *(['-6'] if addresses[0].version == 6 else []), address]
     try:
-        _rps = float(policy.get('requests_per_second') or 1)
-    except (TypeError, ValueError):
-        _rps = 1.0
-    max_rate = str(max(10, int(_rps * 20)))
-    cmd = [
-        nmap_path,
-        '-sT',                    # TCP connect scan
-        '-sV',                    # Version detection
-        '--version-light',        # Light version detection
-        '-Pn',                    # Skip host discovery
-        '-n',                     # No DNS resolution
-        '--max-retries', '1',     # Limit retries
-        '--max-rate', max_rate,   # Bound packets/sec to the policy rate
-        '--host-timeout', '120s', # Host timeout
-        '-p', port_list,          # Port list
-        '-oX', '-',               # XML output to stdout
-        plan['host']              # Target from validated plan
-    ]
-    
-    # Execute nmap with timeout
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False  # Security: no shell injection
-        )
-        stdout, stderr = proc.communicate(timeout=150)
-        
-        if proc.returncode != 0:
-            return {
-                'kind': 'port_scan',
-                'status': 'nmap_error',
-                'vulnerability_verified': False
-            }
-        
-        # Parse XML output
-        return parse_nmap_xml(stdout)
-        
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        return {
-            'kind': 'port_scan',
-            'status': 'timeout',
-            'vulnerability_verified': False
-        }
-    except Exception:
-        return {
-            'kind': 'port_scan',
-            'status': 'parse_error',
-            'vulnerability_verified': False
-        }
+        captured = run_bounded(cmd, deadline_monotonic=deadline)
+    except OSError:
+        return {**base, 'status': 'nmap_error', 'diagnostic': 'spawn_failed'}
+    parsed = parse_nmap_xml(captured['stdout'], expected_address=address, expected_ports=ports)
+    status = parsed['status']
+    if captured['timed_out']:
+        status = 'timeout'
+    elif captured['returncode'] != 0:
+        status = 'nmap_error'
+    elif captured['stdout_truncated'] or captured['stderr_truncated']:
+        status = 'output_limit'
+    return {**base, **parsed, 'status': status, 'capture': capture_metadata(captured),
+            'pinned_address': address, 'partial': status != 'completed'}
 
 
-def parse_nmap_xml(xml_bytes):
-    """Parse nmap XML output into structured port results.
-    
-    Args:
-        xml_bytes: Raw XML bytes from nmap -oX output
-        
-    Returns:
-        Dict with kind, status, ports list
-    """
+def _proxied_scan(policy, host, ports, deadline, base):
+    result = {**base, 'engine': 'proxied_tcp_connect', 'status': 'completed',
+              'partial': False, 'pinned_addresses': [], 'attempted_count': 0,
+              'limitations': ['TCP tunnel establishment only; not Nmap or service detection']}
+    destinations = resolve(policy, host, ports[0])
+    result['pinned_addresses'] = [d[3][0] for d in destinations]
+    # One fixed vetted address, not a DNS fallback or a multiplied scan scope.
+    family, kind, proto, sockaddr = destinations[0]
+    next_connect = 0.0
+    for port in ports:
+        try:
+            pause = next_connect - time.monotonic()
+            if pause > 0:
+                if pause >= remaining(deadline):
+                    raise TimeoutError
+                time.sleep(pause)
+            remaining(deadline)
+            next_connect = time.monotonic() + 1 / policy['requests_per_second']
+            destination = (family, kind, proto, (sockaddr[0], port) if family == socket.AF_INET else (sockaddr[0], port, 0, 0))
+            result['attempted_count'] += 1
+            try:
+                sock = connect_tcp(policy, destination, timeout=min(10, remaining(deadline)), deadline_monotonic=deadline)
+                sock.close()
+                state = 'open'
+            except TargetRefused:
+                state = 'closed'
+            remaining(deadline)
+            result['ports'].append({'port': port, 'protocol': 'tcp', 'state': state,
+                                    'service': '', 'product': '', 'version': '',
+                                    'vulnerability_verified': False})
+        except TimeoutError:
+            result.update(status='timeout', partial=True)
+            break
+        except OSError:
+            result.update(status='transport_error', partial=True, diagnostic='proxy_tunnel_failed')
+            break
+    return result
+
+
+def parse_nmap_xml(xml_bytes, *, expected_address=None, expected_ports=None):
+    base = {'kind': 'port_scan', 'status': 'parse_error', 'ports': [], 'vulnerability_verified': False}
+    if not isinstance(xml_bytes, (str, bytes)) or len(xml_bytes) > 1048576:
+        return base
+    if (b'<!ENTITY' in xml_bytes.upper() if isinstance(xml_bytes, bytes) else '<!ENTITY' in xml_bytes.upper()):
+        return base
     try:
         root = ET.fromstring(xml_bytes)
-    except ET.ParseError:
-        return {
-            'kind': 'port_scan',
-            'status': 'parse_error',
-            'vulnerability_verified': False
-        }
-    
+    except (ET.ParseError, ValueError):
+        # Closed port elements emitted before an interrupted XML document remain
+        # useful partial evidence, but never turn an incomplete run into success.
+        raw = xml_bytes if isinstance(xml_bytes, bytes) else xml_bytes.encode()
+        for match in re.finditer(rb'<port\s[^>]*>.*?</port>', raw, re.S):
+            try:
+                item = parse_port_element(ET.fromstring(match.group()))
+                if item and (expected_ports is None or item['port'] in expected_ports):
+                    base['ports'].append(item)
+            except ET.ParseError:
+                pass
+        return base
+    if root.tag != 'nmaprun':
+        return base
+    hosts = root.findall('host')
+    invalid = not hosts
     ports = []
-    
-    # Find all port elements
-    for host in root.findall('.//host'):
-        for port_elem in host.findall('.//ports/port'):
-            port_info = parse_port_element(port_elem)
-            if port_info:
-                ports.append(port_info)
-    
-    return {
-        'kind': 'port_scan',
-        'status': 'completed',
-        'ports': ports,
-        'vulnerability_verified': False
-    }
+    seen = set()
+    for host in hosts:
+        if host.get('timedout', 'false') != 'false':
+            invalid = True
+        if expected_address is not None:
+            values = [a.get('addr') for a in host.findall('address') if a.get('addrtype') in ('ipv4', 'ipv6')]
+            if values != [expected_address]:
+                invalid = True
+                continue
+        for element in host.findall('ports/port'):
+            item = parse_port_element(element)
+            if item is None or item['port'] in seen or (expected_ports is not None and item['port'] not in expected_ports):
+                invalid = True
+                continue
+            seen.add(item['port'])
+            ports.append(item)
+        # Nmap aggregates uninteresting closed/filtered ports into extraports.
+        for element in host.findall('ports/extraports'):
+            try:
+                if element.get('state') not in ('closed', 'filtered') or int(element.get('count', '0')) <= 0:
+                    invalid = True
+            except ValueError:
+                invalid = True
+    finished = root.find('runstats/finished')
+    if finished is None or finished.get('exit') != 'success':
+        invalid = True
+    if expected_ports is not None:
+        extra = sum(int(x.get('count', '0')) for x in root.findall('host/ports/extraports') if (x.get('count') or '').isdigit())
+        if len(ports) + extra != len(expected_ports):
+            invalid = True
+    elif not ports:
+        invalid = True
+    return {**base, 'ports': ports, 'status': 'parse_error' if invalid else 'completed'}
 
 
 def parse_port_element(port_elem):
-    """Parse a single port XML element.
-    
-    Args:
-        port_elem: ElementTree Element for a port
-        
-    Returns:
-        Dict with port, protocol, state, service, product, version
-        or None if parsing fails
-    """
     try:
-        port_num = int(port_elem.get('portid', '0'))
-        protocol = port_elem.get('protocol', 'tcp')
-        
-        # Get state
-        state_elem = port_elem.find('state')
-        state = state_elem.get('state', 'unknown') if state_elem is not None else 'unknown'
-        
-        # Get service info - only structured fields, no banners/scripts
-        service_elem = port_elem.find('service')
-        service_name = ''
-        product = ''
-        version = ''
-        
-        if service_elem is not None:
-            service_name = service_elem.get('name', '')
-            product = service_elem.get('product', '')
-            version = service_elem.get('version', '')
-        
-        return {
-            'port': port_num,
-            'protocol': protocol,
-            'state': state,
-            'service': service_name,
-            'product': product,
-            'version': version,
-            'vulnerability_verified': False
-        }
+        value = port_elem.get('portid', '')
+        if not value.isdigit():
+            return None
+        port = int(value)
+        state_element = port_elem.find('state')
+        state = state_element.get('state') if state_element is not None else None
+        if not 1 <= port <= 65535 or port_elem.get('protocol') != 'tcp' or state not in ('open', 'closed', 'filtered', 'unfiltered', 'open|filtered', 'closed|filtered'):
+            return None
+        service = port_elem.find('service')
+        # Free-form banners/product/version may contain target-controlled secrets.
+        name = service.get('name', '') if service is not None else ''
+        if not re.fullmatch(r'[A-Za-z0-9._/-]{0,64}', name):
+            name = ''
+        return {'port': port, 'protocol': 'tcp', 'state': state, 'service': name,
+                'product': '', 'version': '', 'vulnerability_verified': False}
     except (ValueError, AttributeError):
         return None
 
@@ -188,17 +186,11 @@ def main():
     parser.add_argument('--policy', required=True)
     parser.add_argument('--target', required=True)
     args = parser.parse_args()
-    
     try:
-        policy = json.loads(Path(args.policy).read_text())
-        result = scan(policy, args.target)
-    except (ValueError, OSError) as exc:
-        print(f'nmap_baseline: invalid policy or target: {exc}', file=sys.stderr)
+        result = scan(json.loads(Path(args.policy).read_text()), args.target)
+    except (ValueError, OSError):
+        print('nmap_baseline: invalid policy or target', file=sys.stderr)
         return 1
-    except PlanError as exc:
-        print(f'nmap_baseline: {exc}', file=sys.stderr)
-        return 1
-    
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result['status'] == 'completed' else 2
 

@@ -1,0 +1,1 @@
+{"id":"yf-http-debug-trace","info":{"name":"Debug traceback candidate","author":"HermesYF","severity":"info"},"http":[{"method":"GET","path":["{{BaseURL}}/"],"matchers":[{"type":"word","part":"body","words":["Traceback (most recent call last)","Whoops, looks like something went wrong.","Werkzeug Debugger"]}]}]}

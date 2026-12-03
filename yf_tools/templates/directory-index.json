@@ -1,0 +1,1 @@
+{"id":"yf-http-directory-index","info":{"name":"Directory index candidate","author":"HermesYF","severity":"info"},"http":[{"method":"GET","path":["{{BaseURL}}/"],"matchers":[{"type":"word","part":"body","words":["<title>Index of /"]}]}]}

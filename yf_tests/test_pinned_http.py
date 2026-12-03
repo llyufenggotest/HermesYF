@@ -45,7 +45,7 @@ class PinnedHTTPTests(unittest.TestCase):
         self.policy = {'targets': ['app.test'], 'allowed_tests': ['http_baseline'],
                        'requests_per_second': 10, 'http_ports': [self.port],
                        'dns_addresses': {'app.test': ['127.0.0.1']},
-                       'allow_private_dns': True, 'http_paths': ['/', '/redirect'],
+                       'allow_private_dns': True, 'allow_direct_loopback': True, 'http_paths': ['/', '/redirect'],
                        'max_targets': 2,
                        'window_start': (now - timedelta(minutes=1)).isoformat(),
                        'window_end': (now + timedelta(minutes=1)).isoformat()}
@@ -174,16 +174,16 @@ class PinnedHTTPTests(unittest.TestCase):
             self.assertEqual(inspect(self.policy, self.url())['http_status'], 200)
             read.assert_not_called()
 
-    def test_public_ipv6_numeric_socket_no_second_resolution(self):
+    def test_loopback_ipv6_numeric_socket_no_second_resolution(self):
         from yf_tools.pinned_http import resolve, PinnedHTTPConnection
-        p = {'dns_addresses': {'app.test': ['2606:4700:4700::1111']}}
-        with patch('socket.getaddrinfo', return_value=answers(80, ['2606:4700:4700::1111'])) as dns:
+        p = {'dns_addresses': {'app.test': ['::1']}, 'allow_private_dns': True}
+        with patch('socket.getaddrinfo', return_value=answers(80, ['::1'])) as dns:
             vetted = resolve(p, 'app.test', 80)
             with patch('socket.socket') as sock:
-                conn = PinnedHTTPConnection('app.test', 80, vetted[0], timeout=10)
+                conn = PinnedHTTPConnection('app.test', 80, vetted[0], timeout=10, policy={'allow_direct_loopback': True})
                 conn.connect()
                 sock.assert_called_once_with(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP)
-                sock.return_value.connect.assert_called_once_with(('2606:4700:4700::1111', 80, 0, 0))
+                sock.return_value.connect.assert_called_once_with(('::1', 80, 0, 0))
             self.assertEqual(dns.call_count, 1)
 
     def test_tls_trusted_ca_sni_and_hostname_verification(self):

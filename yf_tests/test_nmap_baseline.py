@@ -11,6 +11,18 @@ from unittest.mock import patch, MagicMock
 from yf_tools.assessment_plan import PlanError
 
 
+def captured_fixture(proc):
+    """Adapt legacy fixture data to the shared bounded-capture result shape."""
+    try:
+        stdout, stderr = proc.communicate()
+        timed_out = False
+    except subprocess.TimeoutExpired as exc:
+        stdout, stderr, timed_out = exc.output or b'', exc.stderr or b'', True
+    return {'stdout': stdout, 'stderr': stderr, 'returncode': proc.returncode,
+            'timed_out': timed_out, 'stdout_bytes': len(stdout), 'stderr_bytes': len(stderr),
+            'stdout_truncated': False, 'stderr_truncated': False}
+
+
 class NmapBaselineTests(unittest.TestCase):
     def policy(self):
         return {
@@ -18,7 +30,8 @@ class NmapBaselineTests(unittest.TestCase):
             'exclude': [],
             'allowed_tests': ['port_scan'],
             'requests_per_second': 1,
-            'port_scan_ports': [22, 80, 443]
+            'port_scan_ports': [22, 80, 443],
+            'allow_direct_loopback': True
         }
 
     def test_port_scan_not_in_allowed_tests(self):
@@ -73,7 +86,7 @@ class NmapBaselineTests(unittest.TestCase):
         p['port_scan_ports'] = list(range(1, 66))  # 65 ports
         with self.assertRaises(PlanError) as ctx:
             scan(p, '127.0.0.1')
-        self.assertIn('64 ports', str(ctx.exception))
+        self.assertIn('64', str(ctx.exception))
 
     def test_target_not_in_scope(self):
         """Test rejection when target is not in approved scope."""
@@ -87,8 +100,8 @@ class NmapBaselineTests(unittest.TestCase):
         """Test CIDR targets are validated via build_plan."""
         from yf_tools.nmap_baseline import scan
         p = self.policy()
-        p['targets'] = ['192.168.1.0/24']
-        result = scan(p, '192.168.1.50')
+        p['targets'] = ['127.0.0.0/8']
+        result = scan(p, '127.0.0.1')
         self.assertEqual(result['kind'], 'port_scan')
 
     def test_nmap_not_available(self):
@@ -106,7 +119,7 @@ class NmapBaselineTests(unittest.TestCase):
         mock_proc = MagicMock()
         mock_proc.communicate.side_effect = subprocess.TimeoutExpired('nmap', 150)
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         self.assertEqual(result['kind'], 'port_scan')
         self.assertEqual(result['status'], 'timeout')
@@ -119,7 +132,7 @@ class NmapBaselineTests(unittest.TestCase):
         mock_proc.communicate.return_value = (b'', b'Error: permission denied')
         mock_proc.returncode = 1
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         self.assertEqual(result['kind'], 'port_scan')
         self.assertEqual(result['status'], 'nmap_error')
@@ -132,7 +145,7 @@ class NmapBaselineTests(unittest.TestCase):
         mock_proc.communicate.return_value = (b'<incomplete', b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         self.assertEqual(result['kind'], 'port_scan')
         self.assertEqual(result['status'], 'parse_error')
@@ -143,13 +156,13 @@ class NmapBaselineTests(unittest.TestCase):
         from yf_tools.nmap_baseline import scan
         xml = b'''<?xml version="1.0"?>
 <nmaprun scanner="nmap" start="1234567890">
-<host><address addr="127.0.0.1"/><status state="up"/></host>
-</nmaprun>'''
+<host><address addr="127.0.0.1" addrtype="ipv4"/><status state="up"/><ports><extraports state="closed" count="3"/></ports></host>
+<runstats><finished exit="success"/></runstats></nmaprun>'''
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (xml, b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         self.assertEqual(result['kind'], 'port_scan')
         self.assertEqual(result['status'], 'completed')
@@ -162,7 +175,7 @@ class NmapBaselineTests(unittest.TestCase):
         xml = b'''<?xml version="1.0"?>
 <nmaprun scanner="nmap" start="1234567890">
 <host>
-  <address addr="127.0.0.1"/>
+  <address addr="127.0.0.1" addrtype="ipv4"/>
   <status state="up"/>
   <ports>
     <port protocol="tcp" portid="22">
@@ -179,12 +192,12 @@ class NmapBaselineTests(unittest.TestCase):
     </port>
   </ports>
 </host>
-</nmaprun>'''
+<runstats><finished exit="success"/></runstats></nmaprun>'''
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (xml, b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         self.assertEqual(result['kind'], 'port_scan')
         self.assertEqual(result['status'], 'completed')
@@ -194,8 +207,8 @@ class NmapBaselineTests(unittest.TestCase):
         self.assertEqual(result['ports'][0]['protocol'], 'tcp')
         self.assertEqual(result['ports'][0]['state'], 'open')
         self.assertEqual(result['ports'][0]['service'], 'ssh')
-        self.assertEqual(result['ports'][0]['product'], 'OpenSSH')
-        self.assertEqual(result['ports'][0]['version'], '8.2p1 Ubuntu')
+        self.assertEqual(result['ports'][0]['product'], '')
+        self.assertEqual(result['ports'][0]['version'], '')
         self.assertFalse(result['ports'][0]['vulnerability_verified'])
         # Check second port
         self.assertEqual(result['ports'][1]['port'], 80)
@@ -210,7 +223,7 @@ class NmapBaselineTests(unittest.TestCase):
         xml = b'''<?xml version="1.0"?>
 <nmaprun scanner="nmap" start="1234567890">
 <host>
-  <address addr="127.0.0.1"/>
+  <address addr="127.0.0.1" addrtype="ipv4"/>
   <ports>
     <port protocol="tcp" portid="22">
       <state state="open"/>
@@ -219,12 +232,12 @@ class NmapBaselineTests(unittest.TestCase):
     </port>
   </ports>
 </host>
-</nmaprun>'''
+<runstats><finished exit="success"/></runstats></nmaprun>'''
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (xml, b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         result_str = json.dumps(result)
         self.assertNotIn('SECRET_BANNER', result_str)
@@ -235,12 +248,12 @@ class NmapBaselineTests(unittest.TestCase):
     def test_subprocess_called_with_correct_args(self):
         """Test that subprocess is called with correct nmap arguments."""
         from yf_tools.nmap_baseline import scan
-        xml = b'<?xml version="1.0"?><nmaprun><host><address addr="127.0.0.1"/></host></nmaprun>'
+        xml = b'<?xml version="1.0"?><nmaprun><host><address addr="127.0.0.1" addrtype="ipv4"/></host><runstats><finished exit="success"/></runstats></nmaprun>'
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (xml, b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc) as mock_popen:
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)) as mock_popen:
                 scan(self.policy(), '127.0.0.1')
         mock_popen.assert_called_once()
         call_args = mock_popen.call_args
@@ -248,14 +261,14 @@ class NmapBaselineTests(unittest.TestCase):
         # Verify command structure
         self.assertEqual(cmd[0], '/usr/bin/nmap')
         self.assertIn('-sT', cmd)
-        self.assertIn('-sV', cmd)
-        self.assertIn('--version-light', cmd)
+        self.assertNotIn('-sV', cmd)
+        self.assertNotIn('--version-light', cmd)
         self.assertIn('-Pn', cmd)
         self.assertIn('-n', cmd)
         self.assertIn('--max-retries', cmd)
         self.assertIn('1', cmd)
-        self.assertIn('--host-timeout', cmd)
-        self.assertIn('120s', cmd)
+        self.assertIn('--max-rate', cmd)
+        self.assertEqual(cmd[cmd.index('--max-rate')+1], '1')
         self.assertIn('-p', cmd)
         self.assertIn('-oX', cmd)
         self.assertIn('-', cmd)
@@ -268,12 +281,12 @@ class NmapBaselineTests(unittest.TestCase):
         from yf_tools.nmap_baseline import scan
         p = self.policy()
         p['port_scan_ports'] = [22, 80, 443, 8080]
-        xml = b'<?xml version="1.0"?><nmaprun><host><address addr="127.0.0.1"/></host></nmaprun>'
+        xml = b'<?xml version="1.0"?><nmaprun><host><address addr="127.0.0.1" addrtype="ipv4"/></host><runstats><finished exit="success"/></runstats></nmaprun>'
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (xml, b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc) as mock_popen:
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)) as mock_popen:
                 scan(p, '127.0.0.1')
         cmd = mock_popen.call_args[0][0]
         port_idx = cmd.index('-p')
@@ -312,14 +325,13 @@ class NmapBaselineTests(unittest.TestCase):
             self.assertIsInstance(result['ports'], list)
             self.assertFalse(result['vulnerability_verified'])
             
-            # Should find the open port
-            if len(result['ports']) > 0:
-                port_result = result['ports'][0]
-                self.assertEqual(port_result['port'], port)
-                self.assertEqual(port_result['protocol'], 'tcp')
-                self.assertIn(port_result['state'], ['open', 'closed', 'filtered'])
-                self.assertIn('service', port_result)
-                self.assertFalse(port_result['vulnerability_verified'])
+            self.assertEqual(len(result['ports']), 1)
+            port_result = result['ports'][0]
+            self.assertEqual(port_result['port'], port)
+            self.assertEqual(port_result['protocol'], 'tcp')
+            self.assertEqual(port_result['state'], 'open')
+            self.assertIn('service', port_result)
+            self.assertFalse(port_result['vulnerability_verified'])
         finally:
             server_socket.close()
 
@@ -339,7 +351,7 @@ class NmapBaselineTests(unittest.TestCase):
         xml = b'''<?xml version="1.0"?>
 <nmaprun scanner="nmap">
 <host>
-  <address addr="127.0.0.1"/>
+  <address addr="127.0.0.1" addrtype="ipv4"/>
   <ports>
     <port protocol="tcp" portid="22">
       <state state="open"/>
@@ -347,12 +359,12 @@ class NmapBaselineTests(unittest.TestCase):
     </port>
   </ports>
 </host>
-</nmaprun>'''
+<runstats><finished exit="success"/></runstats></nmaprun>'''
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (xml, b'')
         mock_proc.returncode = 0
         with patch('shutil.which', return_value='/usr/bin/nmap'):
-            with patch('subprocess.Popen', return_value=mock_proc):
+            with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                 result = scan(self.policy(), '127.0.0.1')
         self.assertFalse(result['vulnerability_verified'])
         for port in result['ports']:
@@ -366,7 +378,7 @@ class NmapBaselineTests(unittest.TestCase):
         xml = b'''<?xml version="1.0"?>
 <nmaprun scanner="nmap">
 <host>
-  <address addr="127.0.0.1"/>
+  <address addr="127.0.0.1" addrtype="ipv4"/>
   <ports>
     <port protocol="tcp" portid="22">
       <state state="open"/>
@@ -374,17 +386,19 @@ class NmapBaselineTests(unittest.TestCase):
     </port>
   </ports>
 </host>
-</nmaprun>'''
+<runstats><finished exit="success"/></runstats></nmaprun>'''
         with tempfile.TemporaryDirectory() as directory:
             policy_path = Path(directory) / 'policy.json'
-            policy_path.write_text(json.dumps(self.policy()))
+            p = self.policy()
+            p['port_scan_ports'] = [22]
+            policy_path.write_text(json.dumps(p))
             
             mock_proc = MagicMock()
             mock_proc.communicate.return_value = (xml, b'')
             mock_proc.returncode = 0
             
             with patch('shutil.which', return_value='/usr/bin/nmap'):
-                with patch('subprocess.Popen', return_value=mock_proc):
+                with patch('yf_tools.nmap_baseline.run_bounded', return_value=captured_fixture(mock_proc)):
                     with patch('sys.argv', ['nmap_baseline.py', '--policy', str(policy_path), '--target', '127.0.0.1']):
                         import io
                         from contextlib import redirect_stdout
