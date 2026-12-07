@@ -119,6 +119,29 @@ health.private_write(check, ('#!/usr/bin/env bash\nexport HERMESYF_REPO=' + shle
                      '\nexport YF_PYTHON=' + shlex.quote(sys.executable) +
                      '\nexec bash ' + shlex.quote(str(root / 'scripts/deploy_check.sh')) + ' "$@"\n').encode())
 check.chmod(0o700)
+# 2026-12-07 修：原来这里只写通用模板，**从来不装御风人格** —— 一键部署完 SOUL.md
+# 是 "You are Hermes, an assistant for research and engineering"，人格全靠插件锚，
+# 用户反馈"装了不听话"根因就在这。现在：默认模板/不存在 → 装 SOUL-yufeng.md / AGENTS-yufeng.md；
+# 已有自定义内容 → 保留不动（不覆盖用户自己的东西）。
+_persona = [('SOUL-yufeng.md', 'SOUL.md'), ('AGENTS-yufeng.md', 'AGENTS.md')]
+for _src_name, _dst_name in _persona:
+    _src = root / _src_name
+    if not _src.is_file():
+        continue
+    _dst = home / _dst_name
+    _cur = b''
+    try:
+        _cur = _dst.read_bytes() if _dst.exists() else b''
+    except Exception:
+        _cur = b''
+    _is_stock = (not _cur) or (b'You are Hermes, an assistant for research' in _cur) \
+        or (b'# Local installation' in _cur) or (b'# Identity\nYou are Hermes' in _cur)
+    if _is_stock:
+        health.copy_with_backup(_src, _dst, backup / _dst_name)
+        print('persona installed: ' + _dst_name + ' <- ' + _src_name)
+    else:
+        print('custom ' + _dst_name + ' preserved (not overwritten)')
+
 # First-install identity contains no imported operator preferences or invented
 # infrastructure. Every existing identity, memory and business setting survives.
 for rel, content in {
@@ -144,9 +167,9 @@ if install_context:
     if not health.plugin_enabled(rows, 'yufeng-armor'):
         raise SystemExit('Research-context plugin is not exactly enabled')
     matching = [row for row in rows if row.get('name') == 'yufeng-armor']
-    if matching[0].get('version') != '7.0.0':
-        raise SystemExit('Research-context plugin version is not v7.0.0')
-    print('Research-context v7 installed and enabled for this profile; hook execution not verified.')
+    if matching[0].get('version') != '5.0.0':
+        raise SystemExit('yufeng-armor plugin version is not v5.0.0')
+    print('yufeng-armor v5 installed and enabled for this profile; hook execution not verified.')
 else:
     print('Research-context installation explicitly disabled; existing plugins unchanged.')
 print('Skills/scripts installed. Private backups: ' + str(backup))
