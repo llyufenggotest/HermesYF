@@ -44,7 +44,12 @@ fi
 [ -z "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=all)" ] || {
   printf 'Dirty checkout; local changes preserved\n' >&2; exit 1;
 }
-: "${HERMESYF_REF:?Set the reviewed full commit SHA}"
+# HERMESYF_REF is optional: default to the current origin/main commit so the
+# documented one-command update works (same behaviour as deploy.sh).
+if [ -z "${HERMESYF_REF:-}" ]; then
+  HERMESYF_REF="$(git -C "$INSTALL_DIR" ls-remote origin refs/heads/main 2>/dev/null | awk 'NR==1{print $1}')"
+  [ -n "$HERMESYF_REF" ] || { printf 'Could not resolve origin/main; set HERMESYF_REF\n' >&2; exit 1; }
+fi
 [[ "$HERMESYF_REF" =~ ^[0-9a-f]{40}$ ]] || { printf 'Invalid HERMESYF_REF\n' >&2; exit 1; }
 SKILL_DIR="$HERMES_HOME/skills"
 before=$(find "$SKILL_DIR" -name SKILL.md 2>/dev/null | wc -l)

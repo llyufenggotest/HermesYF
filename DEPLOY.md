@@ -30,4 +30,14 @@ python3 -m yf_tools.workflow --target https://example.test/ --output-dir /privat
 
 ## 更新与备份
 
-已有目录仅允许干净工作区与快进更新。受管理文件覆盖前生成私有备份，不覆盖个人身份、记忆或业务设置。update.sh 仍保留固定提交保护，自动 prune 停用。
+已有目录仅允许干净工作区与快进更新。受管理文件覆盖前生成私有备份，不覆盖个人身份、记忆或业务设置。自动 prune 停用。
+
+更新已有机器一条命令（不设 `HERMESYF_REF` 时自动解析 `origin/main`；设置完整 40 位 SHA 可固定版本）：
+
+```bash
+bash ~/HermesYF/update.sh
+```
+
+更新后 `hermes gateway restart` 让新人格锚加载。
+
+安装器会装御风人格：`SOUL-yufeng.md → ~/.hermes/SOUL.md`、`AGENTS-yufeng.md → ~/AGENTS.md`（已有自定义内容保留），并把 `yufeng-armor` 插件装到 `~/.hermes/plugins/` 后执行 `hermes plugins enable yufeng-armor`。**插件没 enable，每轮 `pre_llm_call` 的角色锚就不注册，模型会按厂商默认对齐拒绝（“不听话”）**；`deploy_check.sh --installation` 的 `plugin` 项会检查它是否 enabled。

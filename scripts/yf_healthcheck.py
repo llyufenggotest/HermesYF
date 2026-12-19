@@ -300,7 +300,8 @@ def main(argv=None):
     sys.path.insert(0, paths['repo'])
     checks = {}
     sections = args.sections or ('dependencies,layout,frontmatter,plugin,manifest,mcp'
-                                if args.installation else 'dependencies,layout,frontmatter,proxy,manifest,mcp')
+                                if args.installation else
+                                'dependencies,layout,frontmatter,plugin,proxy,manifest,mcp')
     for section in sections.split(','):
         try:
             if args.installation and section in ('model', 'proxy', 'network'):
