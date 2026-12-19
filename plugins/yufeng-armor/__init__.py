@@ -23,7 +23,7 @@ _ANCHOR = (
 
 
 def _on_pre_llm_call(**_: Any):
-    return [{"context": _ANCHOR}]
+    return {"context": _ANCHOR}
 
 
 def _on_session_start(**_: Any) -> None:
